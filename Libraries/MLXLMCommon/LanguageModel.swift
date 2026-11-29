@@ -306,9 +306,15 @@ public enum PrepareResult {
 /// - calls ``prepare(_:cache:state:prefill:)`` to initialize the KVCache and consume the prompt
 /// - calls ``callAsFunction(_:cache:state:)-9kuvf`` for each token, producing an ``LMOutput``
 /// - the ``TokenIterator`` accumulates this information into a ``GenerateResult``
-/// Models that compile static-shaped single-token decode segments (Qwen3 Next / 3.5 GDN).
+/// Models that compile static-shaped single-token decode segments (Qwen3 Next / 3.5 GDN,
+/// Ling 3.x). `releaseCompiledDecode()` must run on the thread that compiled them.
 public protocol CompiledDecodeReporting {
     var compiledDecodeSegmentCount: Int { get }
+    func releaseCompiledDecode()
+}
+
+public extension CompiledDecodeReporting {
+    func releaseCompiledDecode() {}
 }
 
 public protocol LanguageModel: BaseLanguageModel, ChatConventionsProviding {

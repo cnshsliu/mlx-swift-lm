@@ -65,6 +65,18 @@ public final class CompiledDecodeSegmentCache {
         lock.withLock { functions.compactMap { $0 }.count }
     }
 
+    /// Drop the compiled functions so their traces stop referencing the weights.
+    ///
+    /// MLX's compile cache is thread-local and a compiled trace keeps the arrays it
+    /// captured (the weights) alive until its entry is erased, which happens in the
+    /// compiled function's deinit on the *current* thread. Call this on the thread
+    /// that compiled the segments (the MLX executor thread in the server); from
+    /// another thread the erase silently misses and the model's weights stay
+    /// resident after an unload.
+    public func release() {
+        lock.withLock { functions = [] }
+    }
+
     public func call(
         at index: Int,
         arguments: [MLXArray],

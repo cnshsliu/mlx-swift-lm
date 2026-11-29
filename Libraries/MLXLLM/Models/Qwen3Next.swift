@@ -529,6 +529,8 @@ public class Qwen3NextModelInner: Module {
     /// Number of scheduled single-token compiled segments (traced lazily on first decode).
     var compiledDecodeSegmentCount: Int { decodeSegments.count }
 
+    func releaseCompiledDecode() { compiledSegments.release() }
+
     init(_ args: Qwen3NextConfiguration) {
         precondition(args.vocabularySize > 0)
 
@@ -741,6 +743,8 @@ public class Qwen3NextModel: Module, LLMModel, KVCacheDimensionProvider, Compile
     }
 
     public var compiledDecodeSegmentCount: Int { model.compiledDecodeSegmentCount }
+
+    public func releaseCompiledDecode() { model.releaseCompiledDecode() }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         forward(inputs, cache: cache, useCompiledDecode: true)

@@ -12,6 +12,38 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
+/// Single-token decode uses one compiled function for the whole model.
+/// NOVAMLX_QWEN35_EAGER=1 forces the general path. NOVAMLX_QWEN35_FUSED=0
+/// keeps the 17-segment schedule. The segment path evaluates every piece,
+/// and on a busy GPU those syncs give the machine back between layers.
+private let qwen35ForceEagerDecode: Bool =
+    ProcessInfo.processInfo.environment["NOVAMLX_QWEN35_EAGER"] == "1"
+/// Off unless requested. A whole-model or 16-layer fused step matches a cold
+/// chunk for a few tokens, then falls behind the segmented schedule.
+private let qwen35FusedDecode: Bool =
+    ProcessInfo.processInfo.environment["NOVAMLX_QWEN35_FUSED"] == "1"
+/// Layers per compiled S=1 chunk. A single 64-layer graph ran, then slowed
+/// within the request (about 60 ms, then past 90 ms). Chunks stay on the
+/// flat part of that curve. `NOVAMLX_QWEN35_FUSED_CHUNK` overrides the size.
+private let qwen35FusedChunkLayers: Int = {
+    if let raw = ProcessInfo.processInfo.environment["NOVAMLX_QWEN35_FUSED_CHUNK"],
+        let n = Int(raw), n > 0
+    {
+        return n
+    }
+    return 16
+}()
+/// How many compiled segments share one eval. Stride 4 was slower than
+/// evaluating every segment (decode 8.4 vs 10.0 tok/s on the same boot).
+private let qwen35SegmentEvalStride: Int = {
+    if let raw = ProcessInfo.processInfo.environment["NOVAMLX_QWEN35_SEGMENT_STRIDE"],
+        let n = Int(raw), n > 0
+    {
+        return n
+    }
+    return 1
+}()
+
 // MARK: - Configuration
 
 private enum RopeParametersCodingKey: String, CodingKey {
@@ -326,6 +358,17 @@ final class Qwen35GatedDeltaNet: Module {
         )
     }
 
+    /// Sequence tensors a compiled verify must return so rollback can rebuild
+    /// GDN state. Recurrent state and the pre-step offset stay outside the trace.
+    struct GDNCaptureTensors {
+        var q: MLXArray
+        var k: MLXArray
+        var v: MLXArray
+        var a: MLXArray
+        var b: MLXArray
+        var convInput: MLXArray
+    }
+
     /// Inputs captured during a speculative verify so GDN state can be rebuilt
     /// at an arbitrary accept length (mlx-dspark capture-and-rerun).
     struct SpecCapture {
@@ -355,7 +398,7 @@ final class Qwen35GatedDeltaNet: Module {
     ) -> MLXArray {
         let convState =
             cache?[0] ?? zeroStates(batch: inputs.dim(0), dtype: inputs.dtype).conv
-        let (out, newConvState, newRecState, checkpoint) = forward(
+        let (out, newConvState, newRecState, checkpoint, _) = forward(
             inputs, convState: convState, recState: cache?[1], mask: mask,
             checkpointAfter: checkpointAfter,
             offsetBefore: cache?.offset ?? 0)
@@ -396,12 +439,14 @@ final class Qwen35GatedDeltaNet: Module {
         recState: MLXArray?,
         mask: MLXArray?,
         checkpointAfter: Int? = nil,
-        offsetBefore: Int = 0
+        offsetBefore: Int = 0,
+        emitCapture: Bool = false
     ) -> (
         output: MLXArray,
         convState: MLXArray,
         recurrentState: MLXArray,
-        checkpoint: (conv: MLXArray, recurrent: MLXArray)?
+        checkpoint: (conv: MLXArray, recurrent: MLXArray)?,
+        capture: GDNCaptureTensors?
     ) {
         let B = x.dim(0)
         let S = x.dim(1)
@@ -503,8 +548,14 @@ final class Qwen35GatedDeltaNet: Module {
             }
         }
 
+        let capture: GDNCaptureTensors? =
+            emitCapture
+            ? GDNCaptureTensors(
+                q: qNormed, k: kNormed, v: v, a: a, b: b,
+                convInput: concatenated([convState, qkv], axis: 1))
+            : nil
         let gated = norm(out, gate: z)
-        return (outProj(gated.reshaped(B, S, -1)), newConvState, newRecState, checkpoint)
+        return (outProj(gated.reshaped(B, S, -1)), newConvState, newRecState, checkpoint, capture)
     }
 
     /// The S == 1 depthwise conv as elementwise multiply-adds, so `compile`
@@ -782,7 +833,7 @@ final class Qwen35DecoderLayer: Module {
         // Single-token unmasked decode runs the layer as one traced function
         // (two for full attention, split at the KV write). Everything else
         // takes the general body below.
-        if x.dim(1) == 1, ssmMask == nil {
+        if !qwen35ForceEagerDecode, x.dim(1) == 1, ssmMask == nil {
             if isLinear, let mambaCache = cache as? MambaCache {
                 return decodeLinearLayer(x, cache: mambaCache)
             }
@@ -887,6 +938,40 @@ final class Qwen35DecoderLayer: Module {
         )
     }
 
+    /// Attention inside one compiled step. The KV buffers stay at a fixed
+    /// capacity; `offset` is a traced scalar so the write moves every token
+    /// without a new trace. Padding past `offset + S` is masked.
+    func fusedAttentionBody(
+        x: MLXArray, offset: MLXArray, keys keyBuffer: MLXArray, values valueBuffer: MLXArray
+    ) -> (MLXArray, MLXArray, MLXArray) {
+        let attn = selfAttn!
+        let (queries, gate, rawKeys, rawValues) = attentionPreBody(x: x)
+        let rotatedQueries = attn.rope(queries, offset: offset)
+        let rotatedKeys = attn.rope(rawKeys, offset: offset)
+        let start = offset.reshaped([1]).asType(.int32)
+        let updatedKeys = sliceUpdateDynamic(
+            keyBuffer, update: rotatedKeys, start: start, axes: [2])
+        let updatedValues = sliceUpdateDynamic(
+            valueBuffer, update: rawValues, start: start, axes: [2])
+
+        let sequence = x.dim(1)
+        let capacity = updatedKeys.dim(2)
+        let keyPos = MLXArray(0 ..< capacity).asType(.int32).reshaped([1, 1, 1, capacity])
+        let queryPos =
+            (offset.asType(.int32) + MLXArray(0 ..< sequence).asType(.int32))
+            .reshaped([1, 1, sequence, 1])
+        let allow = keyPos .<= queryPos
+        let mask = MLX.where(
+            allow,
+            MLXArray.zeros([1], dtype: queries.dtype),
+            MLXArray(-1e4).asType(queries.dtype))
+        let attention = MLXFast.scaledDotProductAttention(
+            queries: rotatedQueries, keys: updatedKeys, values: updatedValues,
+            scale: attn.scale, mask: mask)
+        let out = attentionPostBody(x: x, attention: attention, gate: gate)
+        return (out, updatedKeys, updatedValues)
+    }
+
     /// Multi-token variant: the [S, O+S] causal mask array covers the cached
     /// keys plus the causal prefix among the S new queries.
     func attentionCacheStepMasked(
@@ -909,10 +994,23 @@ final class Qwen35DecoderLayer: Module {
     func linearLayerBody(x: MLXArray, convState: MLXArray, recState: MLXArray) -> (
         MLXArray, MLXArray, MLXArray
     ) {
-        let (r, newConvState, newRecState, _) = linearAttn!.forward(
+        let (r, newConvState, newRecState, _, _) = linearAttn!.forward(
             inputLayerNorm(x), convState: convState, recState: recState, mask: nil)
         let h = x + r
         return (h + mlpForward(postAttentionLayerNorm(h)), newConvState, newRecState)
+    }
+
+    /// Same as `linearLayerBody`, plus the GDN inputs rollback needs. Only the
+    /// speculative compile returns those tensors; serial decode does not.
+    func linearLayerBodyCapturing(x: MLXArray, convState: MLXArray, recState: MLXArray) -> (
+        MLXArray, MLXArray, MLXArray, Qwen35GatedDeltaNet.GDNCaptureTensors
+    ) {
+        let (r, newConvState, newRecState, _, capture) = linearAttn!.forward(
+            inputLayerNorm(x), convState: convState, recState: recState, mask: nil,
+            emitCapture: true)
+        let h = x + r
+        let out = h + mlpForward(postAttentionLayerNorm(h))
+        return (out, newConvState, newRecState, capture!)
     }
 
     func attentionPreBody(x: MLXArray) -> (MLXArray, MLXArray, MLXArray, MLXArray) {
@@ -968,12 +1066,19 @@ public class Qwen35TextModelInner: Module {
         self.decodeSegments = segments
         self.compiledSegments = CompiledDecodeSegmentCache(count: segments.count)
         self.verifyCompiledSegments = CompiledDecodeSegmentCache(count: segments.count)
+        self.tapCompiledSegments = CompiledDecodeSegmentCache(count: segments.count)
 
         super.init()
     }
 
     /// Number of scheduled single-token compiled segments (traced lazily on first decode).
     var compiledDecodeSegmentCount: Int { decodeSegments.count }
+
+    func releaseCompiledDecode() {
+        compiledSegments.release()
+        verifyCompiledSegments.release()
+        tapCompiledSegments.release()
+    }
 
     func callAsFunction(_ inputs: MLXArray, cache: [KVCache?]? = nil) -> MLXArray {
         forward(inputs, cache: cache, applyFinalNorm: true)
@@ -991,7 +1096,25 @@ public class Qwen35TextModelInner: Module {
         checkpointAfter: Int? = nil,
         recordSpec: Bool = false
     ) -> MLXArray {
-        if applyFinalNorm, inputs.dim(1) == 1, let caches = cache,
+        // TokenIterator inserts a leading axis. A token that was already
+        // `[batch, seq]` becomes rank 3, and `dim(1) == 1` then describes the
+        // batch axis rather than the sequence. Fold that axis away.
+        let inputs: MLXArray = {
+            if inputs.ndim == 1 {
+                return inputs.expandedDimensions(axis: 0)
+            }
+            if inputs.ndim == 3, inputs.dim(0) == 1 {
+                return inputs.reshaped([inputs.dim(1), inputs.dim(2)])
+            }
+            return inputs
+        }()
+
+        if !qwen35ForceEagerDecode, qwen35FusedDecode, applyFinalNorm, inputs.dim(1) == 1,
+            let caches = cache, let step = fusedDecodeStep(inputs, caches)
+        {
+            return step
+        }
+        if !qwen35ForceEagerDecode, applyFinalNorm, inputs.dim(1) == 1, let caches = cache,
             let step = decodeStep(inputs, caches)
         {
             return step
@@ -1001,7 +1124,7 @@ public class Qwen35TextModelInner: Module {
         // mechanism handles rejection rollback instead. Returns UN-normed
         // hidden (the MTP path norms separately; the normed callers do too
         // since segmentBody's last-segment norm is skipped here).
-        if !recordSpec, inputs.dim(1) > 1, inputs.dim(1) <= 8, let caches = cache,
+        if !qwen35ForceEagerDecode, !recordSpec, inputs.dim(1) > 1, inputs.dim(1) <= 8, let caches = cache,
             let step = verifyStep(inputs, caches)
         {
             return applyFinalNorm ? norm(step) : step
@@ -1139,6 +1262,14 @@ public class Qwen35TextModelInner: Module {
     /// is shape-specialized; mixing S=1 and S=4 in one cache would reuse the
     /// wrong function).
     private let verifyCompiledSegments: CompiledDecodeSegmentCache
+    /// Shape-cached compile for DSpark/DFlash verify. Separate from the serial
+    /// decode cache: each linear layer also returns its rollback inputs.
+    private let tapCompiledSegments: CompiledDecodeSegmentCache
+    /// Compiled S=1 chunks. Keyed by layer range and KV capacity so a buffer
+    /// growth (every 256 tokens) retraces, and a token step does not.
+    private let fusedLock = NSLock()
+    private var fusedCompiledChunks: [String: ([MLXArray]) -> [MLXArray]] = [:]
+    private var fusedNotesRemaining = 8
 
     /// Flat argument/result lists because `compile` takes `[MLXArray]`.
     /// In: `[x]` (token ids for segment 0), then `[attention, gate]` when
@@ -1176,6 +1307,176 @@ public class Qwen35TextModelInner: Module {
         return [hiddenStates] + states
     }
 
+    /// Whole-model S=1 decode. KV writes use a dynamic start index into a
+    /// fixed-capacity buffer, so attention stays inside the trace. Nil falls
+    /// back to the segmented schedule (empty cache, quantized KV, a mask).
+    private func fusedNote(_ text: String) {
+        guard fusedNotesRemaining > 0 else { return }
+        fusedNotesRemaining -= 1
+        let line = "fused-decode \(text)\n"
+        try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
+    }
+
+    private func fusedDecodeStep(_ inputs: MLXArray, _ cache: [KVCache?]) -> MLXArray? {
+        guard inputs.ndim == 2, inputs.dim(0) == 1, inputs.dim(1) == 1 else {
+            fusedNote("shape \(inputs.shape)")
+            return nil
+        }
+        guard cache.count == layers.count else {
+            fusedNote("cache count \(cache.count)")
+            return nil
+        }
+        if createSSMMask(h: inputs, cache: cache[ssmIdx] as? MambaCache) != nil {
+            fusedNote("ssm mask")
+            return nil
+        }
+        guard let faCache = cache[faIdx] else {
+            fusedNote("no fa cache")
+            return nil
+        }
+        if case .none = createAttentionMask(h: inputs, cache: faCache) {
+        } else {
+            fusedNote("attn mask")
+            return nil
+        }
+
+        var mambaCaches = [MambaCache?](repeating: nil, count: layers.count)
+        var attentionCaches = [KVCacheSimple?](repeating: nil, count: layers.count)
+        var capacity = 0
+        for (i, layer) in layers.enumerated() {
+            if layer.isLinear {
+                guard let mambaCache = cache[i] as? MambaCache, mambaCache[0] != nil,
+                    mambaCache[1] != nil
+                else {
+                    fusedNote("mamba \(i) \(String(describing: cache[i].map { type(of: $0) }))")
+                    return nil
+                }
+                mambaCaches[i] = mambaCache
+            } else {
+                guard let kv = cache[i] as? KVCacheSimple, usesPlainAttentionCacheRoute(kv),
+                    kv.reserve(sequenceLength: 1),
+                    let reservedKeys = kv.reservedKeys, let reservedValues = kv.reservedValues
+                else {
+                    fusedNote(
+                        "kv \(i) \(String(describing: cache[i].map { type(of: $0) })) plain=\(cache[i].map { usesPlainAttentionCacheRoute($0) } ?? false)"
+                    )
+                    return nil
+                }
+                if capacity == 0 {
+                    capacity = reservedKeys.dim(2)
+                } else if reservedKeys.dim(2) != capacity || reservedValues.dim(2) != capacity {
+                    fusedNote("cap \(capacity) vs \(reservedKeys.dim(2))")
+                    return nil
+                }
+                attentionCaches[i] = kv
+            }
+        }
+        guard capacity > 0, let anchor = attentionCaches.compactMap({ $0 }).first else { return nil }
+
+        let offset = MLXArray([Int32(anchor.offset)])
+        let chunk = qwen35FusedChunkLayers
+        var hidden = inputs
+        let started = DispatchTime.now().uptimeNanoseconds
+        var chunkMs: [Double] = []
+        var layerStart = 0
+        while layerStart < layers.count {
+            let layerEnd = min(layerStart + chunk, layers.count)
+            var args: [MLXArray] = [hidden, offset]
+            for i in layerStart ..< layerEnd {
+                if layers[i].isLinear {
+                    args.append(mambaCaches[i]![0]!)
+                    args.append(mambaCaches[i]![1]!)
+                } else {
+                    args.append(attentionCaches[i]!.reservedKeys!)
+                    args.append(attentionCaches[i]!.reservedValues!)
+                }
+            }
+            let function = fusedChunkFunction(
+                start: layerStart, end: layerEnd, capacity: capacity)
+            let chunkStarted = DispatchTime.now().uptimeNanoseconds
+            let outputs = function(args)
+            eval(outputs)
+            chunkMs.append(Double(DispatchTime.now().uptimeNanoseconds &- chunkStarted) / 1e6)
+
+            hidden = outputs[0]
+            var cursor = 1
+            for i in layerStart ..< layerEnd {
+                if layers[i].isLinear {
+                    mambaCaches[i]![0] = outputs[cursor]
+                    mambaCaches[i]![1] = outputs[cursor + 1]
+                } else {
+                    attentionCaches[i]!.adoptReservedStorage(
+                        keys: outputs[cursor], values: outputs[cursor + 1])
+                }
+                cursor += 2
+            }
+            layerStart = layerEnd
+        }
+
+        for (i, layer) in layers.enumerated() {
+            if layer.isLinear {
+                mambaCaches[i]!.advance(1)
+            } else {
+                attentionCaches[i]!.offset += 1
+            }
+        }
+        let ms = Double(DispatchTime.now().uptimeNanoseconds &- started) / 1e6
+        let parts = chunkMs.map { String(format: "%.1f", $0) }.joined(separator: "+")
+        fusedNote(String(format: "ran cap=%d chunk=%d %@ total %.1fms", capacity, chunk, parts, ms))
+        return hidden
+    }
+
+    private func fusedChunkFunction(
+        start: Int, end: Int, capacity: Int
+    ) -> ([MLXArray]) -> [MLXArray] {
+        let key = "\(start)-\(end)-cap\(capacity)"
+        return fusedLock.withLock {
+            if let compiled = fusedCompiledChunks[key] {
+                return compiled
+            }
+            let embed = start == 0
+            let applyNorm = end == layers.count
+            let compiled = compile { [unowned self] segmentArgs in
+                self.fusedDecodeBody(
+                    segmentArgs, layerStart: start, layerEnd: end, embed: embed, applyNorm: applyNorm)
+            }
+            fusedCompiledChunks[key] = compiled
+            return compiled
+        }
+    }
+
+    /// Output is the hidden state (normed on the last chunk), then each
+    /// layer's `[conv, rec]` or `[keys, values]` for this chunk only.
+    private func fusedDecodeBody(
+        _ args: [MLXArray], layerStart: Int, layerEnd: Int, embed: Bool, applyNorm: Bool
+    ) -> [MLXArray] {
+        let offset = args[1]
+        var hidden = embed ? embedTokens(args[0]) : args[0]
+        var cursor = 2
+        var states: [MLXArray] = []
+        for index in layerStart ..< layerEnd {
+            let layer = layers[index]
+            if layer.isLinear {
+                let (out, conv, rec) = layer.linearLayerBody(
+                    x: hidden, convState: args[cursor], recState: args[cursor + 1])
+                hidden = out
+                states.append(conv)
+                states.append(rec)
+            } else {
+                let (out, keys, values) = layer.fusedAttentionBody(
+                    x: hidden, offset: offset, keys: args[cursor], values: args[cursor + 1])
+                hidden = out
+                states.append(keys)
+                states.append(values)
+            }
+            cursor += 2
+        }
+        if applyNorm {
+            hidden = norm(hidden)
+        }
+        return [hidden] + states
+    }
+
     /// One decode step through the compiled segments, or nil when this is not
     /// the plain single-token case the schedule assumes — the caller then
     /// takes the general path. Segments split at each KV write: the cache
@@ -1186,10 +1487,14 @@ public class Qwen35TextModelInner: Module {
         guard cache.count == layers.count else { return nil }
         // The schedule is only valid when the masks the general path would
         // build both come out empty.
-        if createSSMMask(h: inputs, cache: cache[ssmIdx] as? MambaCache) != nil { return nil }
-        guard let faCache = cache[faIdx],
-            case .none = createAttentionMask(h: inputs, cache: faCache)
-        else { return nil }
+        if createSSMMask(h: inputs, cache: cache[ssmIdx] as? MambaCache) != nil {
+            return nil
+        }
+        guard let faCache = cache[faIdx] else { return nil }
+        if case .none = createAttentionMask(h: inputs, cache: faCache) {
+        } else {
+            return nil
+        }
 
         // Cache kinds can change mid-generation (`maybeQuantizeKVCache` swaps
         // array entries), so eligibility is re-checked every step.
@@ -1223,6 +1528,15 @@ public class Qwen35TextModelInner: Module {
             ) { [unowned self] segmentArgs in
                 segmentBody(at: segmentIndex, segmentArgs)
             }
+            // Realize a group of segments together. Evaluating all 17
+            // separately spends the step on syncs; leaving every segment in
+            // one lazy graph was ~40 ms, then about twice that once live.
+            let endOfGroup =
+                (segmentIndex + 1) % qwen35SegmentEvalStride == 0
+                || segmentIndex == decodeSegments.count - 1
+            if endOfGroup {
+                eval(outputs)
+            }
 
             carry = outputs[0]
             for (i, layerIndex) in segment.linearLayers.enumerated() {
@@ -1238,6 +1552,9 @@ public class Qwen35TextModelInner: Module {
                 let attention = layers[pre].attentionCacheStep(
                     queries: outputs[head], keys: outputs[head + 2],
                     values: outputs[head + 3], cache: cache[pre]!, mask: .none)
+                if endOfGroup {
+                    eval(attention)
+                }
                 pendingAttention = [attention, outputs[head + 1]]
             }
         }
@@ -1344,6 +1661,152 @@ public class Qwen35TextModelInner: Module {
         // No final norm — verify callers handle it.
         return [hiddenStates] + states
     }
+
+    /// Compiled forward that also returns hidden states at `tapLayerIds` and
+    /// installs `lastSpecCapture` so `rollbackDFlash` can drop rejected tokens.
+    /// Nil when the cache is not the plain single-step kind; the caller uses
+    /// the uncompiled walk. Sequence length is capped by the caller.
+    func compiledTappedForward(
+        _ inputs: MLXArray,
+        cache: [KVCache?],
+        tapLayerIds: Set<Int>
+    ) -> (normed: MLXArray, fused: MLXArray)? {
+        let S = inputs.dim(1)
+        guard S >= 1, S <= 16, cache.count == layers.count else { return nil }
+        if createSSMMask(h: inputs, cache: cache[ssmIdx] as? MambaCache) != nil { return nil }
+        guard let faCache = cache[faIdx] else { return nil }
+        if S == 1 {
+            if case .none = createAttentionMask(h: inputs, cache: faCache) {
+            } else {
+                return nil
+            }
+        }
+
+        var mambaCaches = [MambaCache?](repeating: nil, count: layers.count)
+        for (i, layer) in layers.enumerated() {
+            if layer.isLinear {
+                guard let mambaCache = cache[i] as? MambaCache, mambaCache[0] != nil,
+                    mambaCache[1] != nil
+                else { return nil }
+                mambaCaches[i] = mambaCache
+            } else {
+                guard let kv = cache[i], usesPlainAttentionCacheRoute(kv) else { return nil }
+            }
+        }
+
+        var carry = inputs
+        var pendingAttention: [MLXArray] = []
+        var collected: [MLXArray] = []
+
+        for (segmentIndex, segment) in decodeSegments.enumerated() {
+            var args: [MLXArray] = [carry] + pendingAttention
+            var offsetBefore: [Int: Int] = [:]
+            var recBefore: [Int: MLXArray] = [:]
+            for layerIndex in segment.linearLayers {
+                let mambaCache = mambaCaches[layerIndex]!
+                offsetBefore[layerIndex] = mambaCache.offset
+                recBefore[layerIndex] = mambaCache[1]!
+                args.append(mambaCache[0]!)
+                args.append(mambaCache[1]!)
+            }
+
+            let outputs = tapCompiledSegments.call(
+                at: segmentIndex, arguments: args
+            ) { [unowned self] segmentArgs in
+                self.tapSegmentBody(at: segmentIndex, segmentArgs, taps: tapLayerIds)
+            }
+            eval(outputs)
+
+            carry = outputs[0]
+            var cursor = 1
+            for layerIndex in segment.linearLayers {
+                let mambaCache = mambaCaches[layerIndex]!
+                let gdn = layers[layerIndex].linearAttn!
+                mambaCache[0] = outputs[cursor]
+                mambaCache[1] = outputs[cursor + 1]
+                gdn.lastSpecCapture = Qwen35GatedDeltaNet.SpecCapture(
+                    q: outputs[cursor + 2], k: outputs[cursor + 3], v: outputs[cursor + 4],
+                    a: outputs[cursor + 5], b: outputs[cursor + 6],
+                    recState: recBefore[layerIndex], mask: nil,
+                    convInput: outputs[cursor + 7],
+                    aLog: gdn.aLog, dtBias: gdn.dtBias,
+                    offsetBefore: offsetBefore[layerIndex] ?? 0)
+                mambaCache.advance(S)
+                cursor += 8
+            }
+
+            pendingAttention = []
+            if let pre = segment.attentionPreLayer {
+                let queries = outputs[cursor]
+                let gate = outputs[cursor + 1]
+                let keys = outputs[cursor + 2]
+                let values = outputs[cursor + 3]
+                cursor += 4
+                let attention: MLXArray
+                if S == 1 {
+                    attention = layers[pre].attentionCacheStep(
+                        queries: queries, keys: keys, values: values,
+                        cache: cache[pre]!, mask: .none)
+                } else {
+                    let attnCache = cache[pre]!
+                    let maskArray = createCausalMask(n: S, offset: attnCache.offset)
+                    attention = layers[pre].attentionCacheStepMasked(
+                        queries: queries, keys: keys, values: values,
+                        cache: attnCache, mask: maskArray)
+                }
+                eval(attention)
+                pendingAttention = [attention, gate]
+            }
+            if cursor < outputs.count {
+                collected.append(contentsOf: outputs[cursor...])
+            }
+        }
+
+        let fused: MLXArray
+        if collected.isEmpty {
+            fused = carry
+        } else if collected.count == 1 {
+            fused = collected[0]
+        } else {
+            fused = concatenated(collected, axis: -1)
+        }
+        return (norm(carry), fused)
+    }
+
+    /// Compiled segment plus rollback tensors and any tapped hidden states.
+    /// Output: `[hidden]`, then per linear layer `[conv, rec, q, k, v, a, b, conv]`,
+    /// then `[queries, gate, keys, values]` when the segment ends at attention,
+    /// then tapped hiddens in layer order.
+    private func tapSegmentBody(at index: Int, _ args: [MLXArray], taps: Set<Int>) -> [MLXArray] {
+        let segment = decodeSegments[index]
+        var hiddenStates = index == 0 ? embedTokens(args[0]) : args[0]
+        var tapOut: [MLXArray] = []
+
+        if let post = segment.attentionPostLayer {
+            hiddenStates = layers[post].attentionPostBody(
+                x: hiddenStates, attention: args[1], gate: args[2])
+            if taps.contains(post) { tapOut.append(hiddenStates) }
+        }
+
+        var packed: [MLXArray] = []
+        for (i, layerIndex) in segment.linearLayers.enumerated() {
+            let slot = segment.stateInputOffset + 2 * i
+            let (out, newConv, newRec, cap) = layers[layerIndex].linearLayerBodyCapturing(
+                x: hiddenStates, convState: args[slot], recState: args[slot + 1])
+            hiddenStates = out
+            packed.append(contentsOf: [
+                newConv, newRec, cap.q, cap.k, cap.v, cap.a, cap.b, cap.convInput,
+            ])
+            if taps.contains(layerIndex) { tapOut.append(hiddenStates) }
+        }
+
+        var head: [MLXArray] = []
+        if let pre = segment.attentionPreLayer {
+            let (queries, gate, keys, values) = layers[pre].attentionPreBody(x: hiddenStates)
+            head = [queries, gate, keys, values]
+        }
+        return [hiddenStates] + packed + head + tapOut
+    }
 }
 
 public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider, CompiledDecodeReporting {
@@ -1367,6 +1830,8 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider, Compil
     }
 
     public var compiledDecodeSegmentCount: Int { model.compiledDecodeSegmentCount }
+
+    public func releaseCompiledDecode() { model.releaseCompiledDecode() }
 
     fileprivate static func mtpTokenBatch(_ tokens: MLXArray) -> MLXArray {
         tokens.ndim == 1 ? tokens.reshaped(1, -1) : tokens
@@ -1527,6 +1992,14 @@ extension Qwen35TextModel: DFlashTarget {
         _ tokens: MLXArray, cache: [KVCache]?, tapLayerIds: [Int]
     ) -> (logits: MLXArray, fused: MLXArray) {
         let ids = Self.mtpTokenBatch(tokens)
+        // Short verify is where DSpark spends its time. Compiled segments, same
+        // body as serial decode, plus the drafter's tap hiddens.
+        if ids.dim(1) <= 16, let cache,
+            let tapped = model.compiledTappedForward(
+                ids, cache: cache, tapLayerIds: Set(tapLayerIds))
+        {
+            return (mtpLmHead(tapped.normed), tapped.fused)
+        }
         let record = DFlashLimits.shouldRecordSpec(sequenceLength: ids.dim(1))
         let (normed, fused) = model.forwardTapped(
             ids, cache: cache, tapLayerIds: Set(tapLayerIds), recordSpec: record)
@@ -1574,6 +2047,8 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider, CompiledDe
     }
 
     public var compiledDecodeSegmentCount: Int { languageModel.compiledDecodeSegmentCount }
+
+    public func releaseCompiledDecode() { languageModel.releaseCompiledDecode() }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         languageModel(inputs, cache: cache)
