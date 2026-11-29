@@ -6,12 +6,12 @@ import MLX
 /// Full-attention cache writes split segments because the cache grows at every
 /// token and cannot be mutated inside an MLX compiled function. Linear-layer
 /// state is passed explicitly through the compiled function instead.
-package struct CompiledDecodeSegment: Sendable, Equatable {
-    package var attentionPostLayer: Int?
-    package var linearLayers: [Int]
-    package var attentionPreLayer: Int?
+public struct CompiledDecodeSegment: Sendable, Equatable {
+    public var attentionPostLayer: Int?
+    public var linearLayers: [Int]
+    public var attentionPreLayer: Int?
 
-    package init(
+    public init(
         attentionPostLayer: Int? = nil,
         linearLayers: [Int] = [],
         attentionPreLayer: Int? = nil
@@ -23,14 +23,14 @@ package struct CompiledDecodeSegment: Sendable, Equatable {
 
     /// First linear-state input, after the hidden state and an optional
     /// `[attention, gate]` pair.
-    package var stateInputOffset: Int { attentionPostLayer == nil ? 1 : 3 }
+    public var stateInputOffset: Int { attentionPostLayer == nil ? 1 : 3 }
 
     /// First `[queries, gate, keys, values]` output after the hidden state and
     /// two updated state tensors per linear layer.
-    package var attentionOutputOffset: Int { 1 + 2 * linearLayers.count }
+    public var attentionOutputOffset: Int { 1 + 2 * linearLayers.count }
 
     /// Build the maximal segments separated by full-attention cache writes.
-    package static func schedule(linearLayers: [Bool]) -> [Self] {
+    public static func schedule(linearLayers: [Bool]) -> [Self] {
         var segments: [Self] = []
         var current = Self()
         for (index, isLinear) in linearLayers.enumerated() {
@@ -52,20 +52,20 @@ package struct CompiledDecodeSegment: Sendable, Equatable {
 /// Models create this after their schedule is known. Compilation remains lazy
 /// because model weights are loaded after initialization. The lock ensures two
 /// concurrent first decode calls cannot install different traces.
-package final class CompiledDecodeSegmentCache {
+public final class CompiledDecodeSegmentCache {
     private let lock = NSLock()
     private var functions: [(([MLXArray]) -> [MLXArray])?]
 
-    package init(count: Int) {
+    public init(count: Int) {
         precondition(count > 0, "compiled decode requires at least one segment")
         self.functions = Array(repeating: nil, count: count)
     }
 
-    package var compiledCount: Int {
+    public var compiledCount: Int {
         lock.withLock { functions.compactMap { $0 }.count }
     }
 
-    package func call(
+    public func call(
         at index: Int,
         arguments: [MLXArray],
         body: @escaping ([MLXArray]) -> [MLXArray]

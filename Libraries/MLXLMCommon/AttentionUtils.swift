@@ -5,7 +5,7 @@ import MLX
 ///
 /// Quantized and TurboQuant caches own their complete attention operation, so
 /// compiled model segments must leave those cache routes on the general path.
-package func usesPlainAttentionCacheRoute(_ cache: KVCache) -> Bool {
+public func usesPlainAttentionCacheRoute(_ cache: KVCache) -> Bool {
     !(cache is QuantizedKVCacheProtocol) && !(cache is TurboQuantKVCache)
 }
 
