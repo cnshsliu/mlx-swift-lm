@@ -1,5 +1,6 @@
 // Copyright © 2024 Apple Inc.
 
+import Darwin
 import Foundation
 import MLX
 import MLXNN
@@ -724,6 +725,46 @@ public struct TokenIterator: TokenIteratorProtocol {
     let sampler: LogitSampler
 
     public var tokenCount = 0
+
+    // Per-token phase timing, opt-in via NOVAMLX_TOKEN_PROFILE=1, logged to stderr
+    // every 64 tokens (the worker's stderr lands in the host log).
+    private static let profileEnabled = ProcessInfo.processInfo.environment["NOVAMLX_TOKEN_PROFILE"] == "1"
+    private var profileForwardMs = 0.0  // graph build: cache prepare + model()
+    private var profileCacheMs = 0.0  // commitProcessedTokens + KV quant plan
+    private var profileProcessMs = 0.0  // logits processors (graph)
+    private var profileSampleBuildMs = 0.0  // sampler graph build (CPU)
+    private var profileEvalMs = 0.0  // eval(y): GPU time of forward + sampler
+    private var profileDidSampleMs = 0.0  // didSample processors after the sync
+    private var profileItemMs = 0.0  // .item(): waits for the GPU
+    private var profileAsyncEvalMs = 0.0  // asyncEval of token + cache states
+    private var profileLoopMs = 0.0  // whole next()
+    private var profileCount = 0
+    private var profileWithinStep = false
+
+    private static func profileElapsedMs(_ since: DispatchTime) -> Double {
+        Double(DispatchTime.now().uptimeNanoseconds - since.uptimeNanoseconds) / 1e6
+    }
+
+    private mutating func profileLog() {
+        let n = Double(profileCount)
+        let line = String(
+            format: "[TokenProfile] tokens=%d per token: forward %.2f, cache %.2f, process %.2f, sampleBuild %.2f, eval(gpu) %.2f, didSample %.2f, asyncEval %.2f, item %.2f | loop %.2f ms",
+            profileCount,
+            profileForwardMs / n, profileCacheMs / n, profileProcessMs / n, profileSampleBuildMs / n,
+            profileEvalMs / n, profileDidSampleMs / n, profileAsyncEvalMs / n, profileItemMs / n,
+            profileLoopMs / n)
+        FileHandle.standardError.write(Data((line + "\n").utf8))
+        profileForwardMs = 0
+        profileCacheMs = 0
+        profileProcessMs = 0
+        profileSampleBuildMs = 0
+        profileEvalMs = 0
+        profileDidSampleMs = 0
+        profileItemMs = 0
+        profileAsyncEvalMs = 0
+        profileLoopMs = 0
+        profileCount = 0
+    }
     public let maxTokens: Int?
 
     var kvCachePlan: KVCachePlan { cacheStorage.plan }
@@ -895,30 +936,55 @@ public struct TokenIterator: TokenIteratorProtocol {
     }
 
     mutating func convertToToken(logits: MLXArray) -> MLXArray {
+        let profiling = profileWithinStep
+        var t0 = DispatchTime.now()
         // process the logits (one hot array of possible tokens)
         var logits = logits[0..., -1, 0...]
         logits = processor?.process(logits: logits) ?? logits
+        if profiling { profileProcessMs += Self.profileElapsedMs(t0); t0 = DispatchTime.now() }
 
         // transform logits back to a token
         let y = sampler.sample(logits: logits)
+        if profiling {
+            profileSampleBuildMs += Self.profileElapsedMs(t0)
+            t0 = DispatchTime.now()
+        }
+
+        // Profiling only: evaluate forward + sampler here so the GPU time is
+        // attributed to them and not to the first .item() in didSample.
+        if profiling { eval(y); profileEvalMs += Self.profileElapsedMs(t0); t0 = DispatchTime.now() }
 
         processor?.didSample(token: y)
+        if profiling { profileDidSampleMs += Self.profileElapsedMs(t0) }
 
         return y
     }
 
     /// Evaluate the next token and return the new token (y), updating cache state
     mutating func step(previous: LMInput.Text) -> MLXArray {
-        let result = withPreparedCache(cache, lengths: previous.sequenceLengths) {
+        // A uniform length (every row is a full, unpadded sequence) builds an
+        // all-true SSM mask. Hybrid decode treats any mask as "not the static
+        // compiled shape" and falls back to the eager graph. Skip prepare
+        // unless some row is actually shorter than the step.
+        let profiling = Self.profileEnabled
+        let tStart = DispatchTime.now()
+        let lengths = previous.sequenceLengths
+        let ragged = lengths?.contains { $0 != previous.cacheSequenceLength } ?? false
+        let result = withPreparedCache(cache, lengths: ragged ? lengths : nil) {
             model(previous[text: .newAxis], cache: cache.isEmpty ? nil : cache, state: state)
         }
+        if profiling { profileForwardMs += Self.profileElapsedMs(tStart) }
+        let tCache = DispatchTime.now()
         cacheStorage.commitProcessedTokens(previous.cacheSequenceLength)
         self.state = result.state
 
         // Apply dynamic cache quantization after each step
         kvCachePlan.apply(to: cacheStorage)
-
-        return convertToToken(logits: result.logits)
+        if profiling { profileCacheMs += Self.profileElapsedMs(tCache) }
+        profileWithinStep = profiling
+        let token = convertToToken(logits: result.logits)
+        profileWithinStep = false
+        return token
     }
 
     mutating public func next() -> Int? {
@@ -931,6 +997,8 @@ public struct TokenIterator: TokenIteratorProtocol {
         // loop never returns to a pool boundary on its own; without this,
         // long generations grow host memory without bound.
         return autoreleasepool {
+            let profiling = Self.profileEnabled
+            let tLoop = DispatchTime.now()
             // save current value -- this will be returned
             let previousY = y
 
@@ -940,11 +1008,15 @@ public struct TokenIterator: TokenIteratorProtocol {
             // Evaluate the cache state together with the token: caches update
             // through functional ops (concatenation, slice assignment), and an
             // unevaluated chain of those updates keeps every prior step's
-            // intermediates alive. Python mlx-lm settles cache state the same
-            // way in its generation loop.
+            // intermediates alive.
             asyncEval([token] + cache.flatMap { $0.state })
+            let tItem = DispatchTime.now()
 
             tokenCount += 1
+
+            if profiling {
+                profileAsyncEvalMs += Self.profileElapsedMs(tItem)
+            }
 
             // Periodically return freed buffers that cannot be reused (odd or
             // monotonically growing sizes accumulate in the pool otherwise).
@@ -953,7 +1025,15 @@ public struct TokenIterator: TokenIteratorProtocol {
                 MLX.Memory.clearCache()
             }
 
-            return previousY.tokens.item(Int.self)
+            let result = previousY.tokens.item(Int.self)
+            if profiling {
+                let now = DispatchTime.now()
+                profileItemMs += Self.profileElapsedMs(tItem)
+                profileLoopMs += Self.profileElapsedMs(tLoop)
+                profileCount += 1
+                if profileCount == 64 { profileLog() }
+            }
+            return result
         }
     }
 }
