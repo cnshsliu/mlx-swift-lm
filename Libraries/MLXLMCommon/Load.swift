@@ -369,6 +369,53 @@ private func topLevelSafetensorURLs(in modelDirectory: URL) -> [URL] {
 /// Recover affine `(groupSize, bits)` from packed `weight` + `scales` when the
 /// config's per-layer table does not match this tensor (e.g. a 4-bit MTP mixer
 /// living next to an 8-bit backbone mixer with the same suffix).
+/// What the TIE shards hold, from `tier-manifest.json`: the module paths whose
+/// tensors carry `.scales` (quantized), every module path the shards list, and
+/// the affine spec the converter recorded for them.
+private struct TierShardIndex {
+    var quantized: Set<String>
+    var known: Set<String>
+    var quantization: (bits: Int, groupSize: Int)?
+}
+
+/// Hook contexts and shard names disagree on the SwitchLinear prefix for some
+/// models (`model.layers.N.mlp.switch_mlp.` vs the shard's
+/// `model.layers.N.switch_mlp.`), so compare without the `mlp.` segment.
+private func tierPathKey(_ path: String) -> String {
+    path.replacingOccurrences(of: ".mlp.switch_mlp.", with: ".switch_mlp.")
+}
+
+private func tierShardIndex(modelDirectory: URL) -> TierShardIndex? {
+    let url = modelDirectory.appendingPathComponent("tier-manifest.json")
+    guard let data = try? Data(contentsOf: url),
+        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else { return nil }
+    var index = TierShardIndex(quantized: [], known: [], quantization: nil)
+    var quantized: Set<String> = []
+    var known: Set<String> = []
+    func record(_ tensors: [String]) {
+        for name in tensors {
+            for suffix in [".weight", ".scales", ".biases", ".bias"] where name.hasSuffix(suffix) {
+                known.insert(tierPathKey(String(name.dropLast(suffix.count))))
+                if suffix == ".scales" { quantized.insert(tierPathKey(String(name.dropLast(suffix.count)))) }
+            }
+        }
+    }
+    func tensorList(_ entry: Any) -> [String] {
+        (entry as? [String: Any])?["tensors"] as? [String] ?? []
+    }
+    for entry in (json["experts"] as? [Any]) ?? [] { record(tensorList(entry)) }
+    for entry in (json["layers"] as? [Any]) ?? [] { record(tensorList(entry)) }
+    if let q = (json["quantization"] as? [String: Any]), let bits = q["bits"] as? Int,
+        let group = q["group_size"] as? Int
+    {
+        index.quantization = (bits, group)
+    }
+    index.quantized = quantized
+    index.known = known
+    return index
+}
+
 private func inferAffineQuantSpec(
     lastDim: Int,
     packedWeight: MLXArray,
@@ -438,9 +485,14 @@ public func loadWeights(
     // (not in the in-memory weights dict). The standard quantize() check
     // (`if weights["\(path).scales"] != nil`) returns false for all layer
     // Linears → they stay as base Linear → uint32 weight assignment crashes
-    // matmul. Force quantization for any Linear when manifest exists.
+    // matmul. Quantize the modules whose shard tensors carry `.scales` (the
+    // manifest lists them); with a `quantization` config every Linear, Embedding
+    // and SwitchLinear as before. A pre-quantized pack without a config block
+    // (Ling-3.2-air) takes bits/group from the manifest and leaves its bf16
+    // Linears (gate projections, b_proj, ...) as Linear for the bf16 shards.
     let manifestExists = FileManager.default.fileExists(
         atPath: modelDirectory.appendingPathComponent("tier-manifest.json").path)
+    let tierShards = manifestExists ? tierShardIndex(modelDirectory: modelDirectory) : nil
 
     // quantize if needed
     if quantization != nil || perLayerQuantization != nil || manifestExists {
@@ -452,14 +504,38 @@ public func loadWeights(
                 } else {
                     spec = quantization?.asTuple
                 }
-            } else if manifestExists
-                && (module is Linear || module is Embedding || module is SwitchLinear)
+            } else if manifestExists,
+                module is Linear || module is Embedding || module is SwitchLinear
             {
-                if let perLayerQuantization {
-                    spec = perLayerQuantization.quantization(layer: path)?.asTuple
-                        ?? quantization?.asTuple
-                } else {
-                    spec = quantization?.asTuple
+                // The manifest lists which shard tensors carry `.scales`. Quantize
+                // exactly those (bits/group from the config, or from the manifest
+                // for a pre-quantized pack without a config block) and leave a
+                // bf16 shard module a plain Linear for the hook to fill. A module
+                // with no shard record at all keeps the legacy rule: the config
+                // spec, if any.
+                let key = tierPathKey(path)
+                let shardQuantized = tierShards?.quantized.contains(key) ?? false
+                let shardKnown = tierShards?.known.contains(key) ?? false
+                if shardQuantized {
+                    if let perLayerQuantization {
+                        spec = perLayerQuantization.quantization(layer: path)?.asTuple
+                            ?? quantization?.asTuple
+                    } else if let q = tierShards?.quantization {
+                        spec = (q.groupSize, q.bits, .affine)
+                    } else {
+                        spec = quantization?.asTuple
+                    }
+                } else if !shardKnown, weights["\(path).weight"] == nil, weights["\(path).scales"] == nil {
+                    // Legacy manifest without tensor lists: everything lives in
+                    // shards and the config spec applies. A tier-0 module with
+                    // bf16 weights in hand (lm_head, embeddings, a router) is
+                    // left alone.
+                    if let perLayerQuantization {
+                        spec = perLayerQuantization.quantization(layer: path)?.asTuple
+                            ?? quantization?.asTuple
+                    } else {
+                        spec = quantization?.asTuple
+                    }
                 }
             }
             guard var spec else { return nil }
