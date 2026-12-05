@@ -81,6 +81,9 @@ public enum LLMTypeRegistry {
         "nanbeige": create(NanbeigeConfiguration.self, NanbeigeModel.init),
         "qwen4_exp": create(Qwen4ExpConfiguration.self, Qwen4ExpModel.init),
         "qwen4_exp_text": create(Qwen4ExpTextConfiguration.self, Qwen4ExpTextModel.init),
+        // Qwen4-35B-A3B: same architecture as qwen4_exp (transformers subclasses it).
+        "qwen4_moe": create(Qwen4ExpConfiguration.self, Qwen4ExpModel.init),
+        "qwen4_moe_text": create(Qwen4ExpTextConfiguration.self, Qwen4ExpTextModel.init),
         "minicpm": create(MiniCPMConfiguration.self, MiniCPMModel.init),
         "starcoder2": create(Starcoder2Configuration.self, Starcoder2Model.init),
         "cohere": create(CohereConfiguration.self, CohereModel.init),

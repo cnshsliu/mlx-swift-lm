@@ -902,12 +902,39 @@ final class Qwen4ExpShardedEmbedding: Module {
         for size in sizes { offsets.append(offsets.last! + size) }
         self.shardOffsets = offsets
         self.dims = dims
+        self.isPerHead = false
         self._shards.wrappedValue = sizes.map { Embedding(embeddingCount: max($0, 1), dimensions: dims) }
         self.weightScale = MLXArray.ones([1])
         super.init()
     }
 
+    /// One table per n-gram head (mlx-lm layout, e.g. mlx-community Qwen4-35B-A3B):
+    /// `shards[h]` holds exactly head `h`'s prime-sized vocabulary.
+    let isPerHead: Bool
+
+    init(headSizes: [Int], dims: Int) {
+        var offsets = [0]
+        for size in headSizes { offsets.append(offsets.last! + size) }
+        self.shardOffsets = offsets
+        self.dims = dims
+        self.isPerHead = true
+        self._shards.wrappedValue = headSizes.map { Embedding(embeddingCount: max($0, 1), dimensions: dims) }
+        self.weightScale = MLXArray.ones([1])
+        super.init()
+    }
+
     func callAsFunction(_ indices: MLXArray) -> MLXArray {
+        if isPerHead, indices.dim(-1) == shards.count {
+            // indices [..., H] carry global ids (head offset included).
+            let local = indices.asType(.int32)
+            var heads = [MLXArray]()
+            heads.reserveCapacity(shards.count)
+            for h in 0 ..< shards.count {
+                let ids = local[.ellipsis, h] - Int32(shardOffsets[h])
+                heads.append(shards[h](ids) * weightScale)
+            }
+            return stacked(heads, axis: -2)
+        }
         let shape = indices.shape
         let flat = indices.reshaped([-1]).asType(.int32)
         if flat.size == 0 {
@@ -941,6 +968,16 @@ final class Qwen4ExpNGramEmbedding: Module {
     @ParameterInfo(key: "ngram_heads_offsets") var ngramHeadsOffsets: MLXArray
 
     @ModuleInfo(key: "ngram_embedding") var ngramEmbedding: Qwen4ExpShardedEmbedding
+    let headVocabSizes: [Int]
+    let perHeadDim: Int
+
+    /// Switch to one table per head (mlx-lm checkpoint layout). Call before
+    /// quantization and weight update.
+    func usePerHeadTables() {
+        guard !ngramEmbedding.isPerHead else { return }
+        let replacement = Qwen4ExpShardedEmbedding(headSizes: headVocabSizes, dims: perHeadDim)
+        update(modules: ModuleChildren.unflattened(["ngram_embedding": replacement]))
+    }
 
     init(_ args: Qwen4ExpTextConfiguration, embeddingDim: Int, layerIdx: Int, pleLayerIndex: Int) {
         self.ngramSize = max(args.ngramSize, 2)
@@ -971,6 +1008,8 @@ final class Qwen4ExpNGramEmbedding: Module {
         let divisor = max(args.makeNgramVocabSizeDivisibleBy, 1)
         let padded = ((total + divisor - 1) / divisor) * divisor
         let perHeadDim = max(1, embeddingDim / max(ngramHeads, 1))
+        self.headVocabSizes = headVocabSizes
+        self.perHeadDim = perHeadDim
         _ngramEmbedding.wrappedValue = Qwen4ExpShardedEmbedding(
             numEmbeddings: max(padded, 1),
             dims: perHeadDim,
@@ -1383,7 +1422,8 @@ public class Qwen4ExpTextModel: Module, LLMModel, KVCacheDimensionProvider {
         if configuration.tieWordEmbeddings {
             weights["lm_head.weight"] = nil
         }
-        weights = Qwen4ExpModel.canonicalizeRMSNorm(weights)
+        weights = Qwen4ExpModel.adaptMlxLmLayout(weights, text: self)
+            ?? Qwen4ExpModel.canonicalizeRMSNorm(weights)
         attachNativeMtp(from: weights)
         return weights
     }
@@ -1501,7 +1541,8 @@ public class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
         if languageModel.configuration.tieWordEmbeddings {
             nested["language_model.lm_head.weight"] = nil
         }
-        nested = Self.canonicalizeRMSNorm(nested)
+        nested = Self.adaptMlxLmLayout(nested, text: languageModel)
+            ?? Self.canonicalizeRMSNorm(nested)
         languageModel.attachNativeMtp(from: nested)
         return nested
     }
@@ -1607,6 +1648,61 @@ public class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
                 }
             }
         }
+    }
+
+    /// mlx-lm `qwen4_exp` conversions (mlx-community Qwen4-35B-A3B, `qwen4_moe`) differ
+    /// from the HF/mlx-vlm layout: one n-gram table per head (`ngram_embedding.<h>.`),
+    /// `1 + w` norms already folded, and block inject merged into the mix-down rows.
+    /// Returns the weights in this port's layout and switches PLE tables to per-head.
+    static func adaptMlxLmLayout(
+        _ weights: [String: MLXArray], text: Qwen4ExpTextModel
+    ) -> [String: MLXArray]? {
+        let perHead = try! NSRegularExpression(pattern: #"\.ngram_embedding\.\d+\.(weight|scales|biases)$"#)
+        let isMlxLm = weights.keys.contains { key in
+            let ns = key as NSString
+            return perHead.firstMatch(in: key, range: NSRange(location: 0, length: ns.length)) != nil
+        }
+        guard isMlxLm else { return nil }
+        for layer in text.model.layers { layer.ple?.pleEmbedding.usePerHeadTables() }
+
+        let args = text.configuration
+        let foldOne = [
+            "q_layernorm.weight", "k_layernorm.weight", "q_norm.weight", "k_norm.weight",
+            "hc_norm.weight", "norm_key.weight", "norm_query.weight", "norm_conv.weight",
+        ]
+        var out = [String: MLXArray]()
+        for (rawKey, value) in weights {
+            let ns = rawKey as NSString
+            let key = perHead.stringByReplacingMatches(
+                in: rawKey, range: NSRange(location: 0, length: ns.length),
+                withTemplate: "") == rawKey
+                ? rawKey
+                : rawKey.replacingOccurrences(of: ".ngram_embedding.", with: ".ngram_embedding.shards.")
+            if foldOne.contains(where: { key.hasSuffix($0) }) && !key.contains("linear_attn.norm") {
+                out[key] = value.asType(.float32) - 1
+            } else {
+                out[key] = value
+            }
+        }
+        // Split `input_mix_weight_down` [lowrank + hc, in] back into down + block inject.
+        let lowrank = args.hcLowrank
+        for key in out.keys where key.hasSuffix("input_mix_weight_down.weight") {
+            guard let w = out[key], w.dim(0) == lowrank + args.hcCount else { continue }
+            let base = String(key.dropLast("input_mix_weight_down.weight".count))
+            for name in ["weight", "scales", "biases"] {
+                guard let v = out["\(base)input_mix_weight_down.\(name)"] else { continue }
+                out["\(base)input_mix_weight_down.\(name)"] = v[..<lowrank]
+                out["\(base)block_inject_weight.\(name)"] = v[lowrank...]
+            }
+        }
+        // mlx-lm checkpoints carry no n-gram scale and no hash constants (they are
+        // rebuilt from config); take the model's own values so verify(.all) passes.
+        let own = Dictionary(uniqueKeysWithValues: text.parameters().flattened())
+        let modelPrefix = weights.keys.contains { $0.hasPrefix("language_model.") } ? "language_model." : ""
+        for (key, value) in own where key.contains(".ple.ple_embedding.") && !key.contains(".shards.") {
+            if out[modelPrefix + key] == nil { out[modelPrefix + key] = value }
+        }
+        return out
     }
 
     public static func canonicalizeRMSNorm(_ weights: [String: MLXArray]) -> [String: MLXArray] {
