@@ -420,22 +420,17 @@ final class Qwen4ExpRMSNorm: Module {
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let dtype = x.dtype
-        var y = x.asType(.float32)
-        let weight = self.weight.asType(.float32)
-        if let groupSize {
-            var shape = y.shape
-            shape[shape.count - 1] = -1
-            shape.append(groupSize)
-            y = y.reshaped(shape)
-            let w = weight.reshaped([-1, groupSize])
-            y = y * rsqrt(y.square().mean(axis: -1, keepDims: true) + eps)
-            y = y * (1.0 + w)
-            y = y.reshaped(x.shape)
-        } else {
-            y = y * rsqrt(y.square().mean(axis: -1, keepDims: true) + eps)
-            y = y * (1.0 + weight)
-        }
-        return y.asType(dtype)
+        // mlx-lm qwen4_exp RMSNorm: fast rms_norm accumulates in float32 inside the
+        // kernel; `1 + w` is applied in the input dtype.
+        let scale = 1 + weight.asType(dtype)
+        guard let groupSize else { return MLXFast.rmsNorm(x, weight: scale, eps: eps) }
+        var shape = x.shape
+        shape[shape.count - 1] = -1
+        shape.append(groupSize)
+        let normed = MLXFast.rmsNorm(
+            x.reshaped(shape), weight: MLXArray.ones([groupSize], dtype: dtype), eps: eps
+        ).reshaped(x.shape)
+        return normed * scale
     }
 }
 
@@ -554,9 +549,13 @@ final class Qwen4ExpGatedDeltaNet: Module {
         var k = convSplit[1].reshaped(B, S, numKHeads, headKDim)
         let v = convSplit[2].reshaped(B, S, numVHeads, headVDim)
 
-        let scale = pow(Float(headKDim), -0.5)
-        q = q * rsqrt(q.square().sum(axis: -1, keepDims: true) + 1e-6) * scale
-        k = k * rsqrt(k.square().sum(axis: -1, keepDims: true) + 1e-6)
+        // L2 norm via fast rms_norm (mlx-lm normalize_qk): the reference eps is
+        // added to sum(x^2); rms_norm adds it to mean(x^2), so scale it by 1/Dk.
+        let invScale = pow(Float(headKDim), -0.5)
+        let ones = MLXArray.ones([headKDim], dtype: q.dtype)
+        let rmsEps = 1e-6 * invScale * invScale
+        q = (invScale * invScale) * MLXFast.rmsNorm(q, weight: ones, eps: rmsEps)
+        k = invScale * MLXFast.rmsNorm(k, weight: ones, eps: rmsEps)
 
         let state = cache?[1]
         let (out, newState) = gatedDeltaUpdate(
@@ -867,8 +866,31 @@ final class Qwen4ExpGatedResidual: Module {
         return (mix * streams).mean(axis: -2)
     }
 
+    /// mlx-lm checkpoints store block inject as the last `hcCount` rows of
+    /// `input_mix_weight_down`; keep them fused so one matmul serves both.
+    private(set) var isInjectFused = false
+
+    func useFusedInject(lowrank: Int) {
+        guard useCombine, !isInjectFused else { return }
+        isInjectFused = true
+        update(modules: ModuleChildren.unflattened([
+            "input_mix_weight_down": Linear(hcCount * hiddenSize, lowrank + hcCount, bias: false)
+        ]))
+        _blockInject.wrappedValue = nil
+    }
+
     func callAsFunction(_ hyperInput: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
         let normed = hcNorm(hyperInput)
+        if isInjectFused {
+            let down = inputMixDown(normed)
+            let lowrank = down.dim(-1) - hcCount
+            var mix = silu(down[.ellipsis, ..<lowrank] / Float(hcCount))
+            mix = sigmoid(inputMixUp(mix))
+            mix = mix.reshaped(mix.shape.dropLast() + [hcCount, hiddenSize])
+            let streams = normed.reshaped(normed.shape.dropLast() + [hcCount, hiddenSize])
+            let mixedInput = (mix * streams).mean(axis: -2)
+            return (mixedInput, hyperInput, 2 * sigmoid(down[.ellipsis, lowrank...] / Float(hcCount)))
+        }
         var mix = silu(inputMixDown(normed) / Float(hcCount))
         mix = sigmoid(inputMixUp(mix))
         mix = mix.reshaped(mix.shape.dropLast() + [hcCount, hiddenSize])
@@ -1149,7 +1171,7 @@ final class Qwen4ExpPLELayer: Module {
         let queries = normQuery(hiddenStates).reshaped(
             hiddenStates.shape.dropLast() + [hcCount, hiddenSize])
         var gate = (keys * queries).sum(axis: -1, keepDims: true) / sqrt(Float(hiddenSize))
-        gate = MLX.sign(gate) * sqrt(MLX.maximum(MLX.abs(gate), MLXArray(Float(1e-6))))
+        gate = MLX.sign(gate) * sqrt(MLX.maximum(MLX.abs(gate), MLXArray(Float(1e-6)).asType(gate.dtype)))
         var gatedValues = sigmoid(gate) * values.expandedDimensions(axis: -2)
         gatedValues = gatedValues.reshaped(hiddenStates.shape)
         var normed = normConv(gatedValues)
@@ -1679,28 +1701,31 @@ public class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
                 ? rawKey
                 : rawKey.replacingOccurrences(of: ".ngram_embedding.", with: ".ngram_embedding.shards.")
             if foldOne.contains(where: { key.hasSuffix($0) }) && !key.contains("linear_attn.norm") {
-                out[key] = value.asType(.float32) - 1
+                out[key] = (value.asType(.float32) - 1).asType(value.dtype)
             } else {
                 out[key] = value
             }
         }
-        // Split `input_mix_weight_down` [lowrank + hc, in] back into down + block inject.
+        // `input_mix_weight_down` [lowrank + hc, in] carries block inject in its last
+        // hc rows. Keep it fused (one matmul, as mlx-lm does) when every layer has it.
         let lowrank = args.hcLowrank
-        for key in out.keys where key.hasSuffix("input_mix_weight_down.weight") {
-            guard let w = out[key], w.dim(0) == lowrank + args.hcCount else { continue }
-            let base = String(key.dropLast("input_mix_weight_down.weight".count))
-            for name in ["weight", "scales", "biases"] {
-                guard let v = out["\(base)input_mix_weight_down.\(name)"] else { continue }
-                out["\(base)input_mix_weight_down.\(name)"] = v[..<lowrank]
-                out["\(base)block_inject_weight.\(name)"] = v[lowrank...]
+        let fusedDowns = out.filter { $0.key.hasSuffix("_hyper_connection.input_mix_weight_down.weight") }
+        if !fusedDowns.isEmpty, fusedDowns.values.allSatisfy({ $0.dim(0) == lowrank + args.hcCount }) {
+            for layer in text.model.layers {
+                layer.attnHyper.useFusedInject(lowrank: lowrank)
+                layer.mlpHyper.useFusedInject(lowrank: lowrank)
             }
         }
         // mlx-lm checkpoints carry no n-gram scale and no hash constants (they are
         // rebuilt from config); take the model's own values so verify(.all) passes.
         let own = Dictionary(uniqueKeysWithValues: text.parameters().flattened())
         let modelPrefix = weights.keys.contains { $0.hasPrefix("language_model.") } ? "language_model." : ""
+        let floatType = out.first { $0.key.hasSuffix("hc_norm.weight") }?.value.dtype ?? .bfloat16
         for (key, value) in own where key.contains(".ple.ple_embedding.") && !key.contains(".shards.") {
-            if out[modelPrefix + key] == nil { out[modelPrefix + key] = value }
+            // weightScale multiplies the table output; float32 ones would promote the
+            // whole residual stream to float32.
+            let filled = key.hasSuffix("weightScale") ? value.asType(floatType) : value
+            if out[modelPrefix + key] == nil { out[modelPrefix + key] = filled }
         }
         return out
     }
@@ -1728,7 +1753,7 @@ public class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
                 || key.contains("norm_key") || key.contains("norm_query")
                 || key.contains("norm_conv") || key.contains("pre_fc_norm")
             {
-                out[key] = value.asType(.float32) - 1
+                out[key] = (value.asType(.float32) - 1).asType(value.dtype)
             }
         }
         return out
