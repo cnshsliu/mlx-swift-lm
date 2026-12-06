@@ -60,6 +60,8 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
     public var ropeTheta: Float = 10_000_000
     public var partialRotaryFactor: Float = 0.25
     public var ropeScaling: [String: StringOrNumber]?
+    /// MRoPE (t, h, w) sections over the rotary frequency pairs, axes interleaved.
+    public var mropeSection: [Int] = [11, 11, 10]
     public var mtpNumHiddenLayers: Int = 0
 
     enum CodingKeys: String, CodingKey {
@@ -177,6 +179,7 @@ public struct Qwen4ExpTextConfiguration: Codable, Sendable {
             }
             ropeTheta = rp["rope_theta"]?.asFloat() ?? 10_000_000
             partialRotaryFactor = rp["partial_rotary_factor"]?.asFloat() ?? 0.25
+            mropeSection = rp["mrope_section"]?.asInts() ?? [11, 11, 10]
             ropeScaling = rp
         } else {
             ropeTheta = try c.decodeIfPresent(Float.self, forKey: .ropeTheta) ?? 10_000_000
@@ -303,35 +306,49 @@ private func buildLayerMultipliers(
     return MLXArray(multipliers)
 }
 
-private func rotaryAtPositions(
-    _ x: MLXArray, positions: MLXArray, theta: Float, rotaryDims: Int
+/// The frequency pair of each MRoPE axis (t, h, w), interleaved as mlx-lm `MRoPE`.
+public func qwen4MRoPEAxes(sections: [Int], half: Int) -> [Int32] {
+    var axes = [Int32](repeating: 0, count: half)
+    for axis in 1 ... 2 where axis < sections.count {
+        for i in stride(from: axis, to: min(3 * sections[axis], half), by: 3) {
+            axes[i] = Int32(axis)
+        }
+    }
+    return axes
+}
+
+/// RoPE at explicit positions: `[B, L]`, or `[3, B, L]` (t, h, w) for MRoPE when
+/// `sections` is set. `x` is `[B, H, L, D]`; only the first `rotaryDims` rotate.
+func rotaryAtPositions(
+    _ x: MLXArray, positions: MLXArray, theta: Float, rotaryDims: Int, sections: [Int]? = nil
 ) -> MLXArray {
     let dim = x.dim(-1)
     let rd = min(max(rotaryDims, 2), dim)
     let half = rd / 2
     guard half > 0 else { return x }
 
-    var pos = positions.asType(.float32)
-    if pos.ndim == 3 {
-        pos = pos[0]
-    }
-    if pos.ndim == 1 {
-        pos = pos.expandedDimensions(axis: 0)
-    }
-    // pos: [B, L]  x: [B, H, L, D]
     let freqIdx = MLXArray(Array(0 ..< half)).asType(.float32)
     let freqs = 1.0 / MLX.pow(MLXArray(theta), freqIdx * (2.0 / Float(rd)))
-    let angles = pos[0..., .newAxis, 0..., .newAxis] * freqs[.newAxis, .newAxis, .newAxis, 0...]
+    var pos = positions.asType(.float32)
+    let angles: MLXArray
+    if pos.ndim == 3, let sections {
+        // [3, B, L] -> the axis of each pair -> [B, 1, L, half]
+        let axes = MLXArray(qwen4MRoPEAxes(sections: sections, half: half))
+        let perPair = take(pos, axes, axis: 0).transposed(1, 2, 0)
+        angles = perPair[0..., .newAxis, 0..., 0...] * freqs
+    } else {
+        if pos.ndim == 3 { pos = pos[0] }
+        if pos.ndim == 1 { pos = pos.expandedDimensions(axis: 0) }
+        angles = pos[0..., .newAxis, 0..., .newAxis] * freqs[.newAxis, .newAxis, .newAxis, 0...]
+    }
     let cos = MLX.cos(angles).asType(x.dtype)
     let sin = MLX.sin(angles).asType(x.dtype)
 
-    let rotated = x[0..., 0..., 0..., 0 ..< rd]
-    let rest = rd < dim ? x[0..., 0..., 0..., rd...] : nil
-    let x1 = rotated[0..., 0..., 0..., 0 ..< half]
-    let x2 = rotated[0..., 0..., 0..., half...]
+    let x1 = x[.ellipsis, 0 ..< half]
+    let x2 = x[.ellipsis, half ..< rd]
     let rotatedOut = concatenated([x1 * cos - x2 * sin, x1 * sin + x2 * cos], axis: -1)
-    if let rest {
-        return concatenated([rotatedOut, rest], axis: -1)
+    if rd < dim {
+        return concatenated([rotatedOut, x[.ellipsis, rd...]], axis: -1)
     }
     return rotatedOut
 }
@@ -357,6 +374,11 @@ public final class Qwen4ExpLinearCache: ArraysCache {
 public final class QSAKVCache: KVCacheSimple {
     public var indexKeys: MLXArray?
     public var indexPositionIds: MLXArray?
+    /// Position minus cache index for tokens after an image (MRoPE): text continues
+    /// one past the image's largest position. 0 for text-only prompts.
+    public var positionDelta: Int = 0
+
+    public override var ropeOffset: RoPEOffset { .scalar(offset + positionDelta) }
 
     public func updateIndexer(keys: MLXArray, positionIds: MLXArray) -> (MLXArray, MLXArray) {
         if let existing = indexKeys, let existingPos = indexPositionIds {
@@ -386,6 +408,7 @@ public final class QSAKVCache: KVCacheSimple {
         new.offset = self.offset
         new.indexKeys = indexKeys.map { $0[.ellipsis] }
         new.indexPositionIds = indexPositionIds.map { $0[.ellipsis] }
+        new.positionDelta = positionDelta
         return new
     }
 
@@ -694,6 +717,7 @@ final class Qwen4ExpQSAIndexer: Module {
     let blockTopk: Int
     let ropeTheta: Float
     let rotaryDims: Int
+    let mropeSection: [Int]
 
     @ModuleInfo(key: "index_qk_proj") var indexQkProj: Linear
     @ModuleInfo(key: "q_layernorm") var qLayernorm: Qwen4ExpRMSNorm
@@ -707,7 +731,9 @@ final class Qwen4ExpQSAIndexer: Module {
         self.compressRatio = max(1, args.indexerCompressRatio)
         self.blockTopk = tokenBudget / compressRatio
         self.ropeTheta = args.ropeTheta
-        self.rotaryDims = max(2, Int(Float(headDim) * args.partialRotaryFactor))
+        // The attention's rotary width (head_dim, not indexer_head_dim), as mlx-lm.
+        self.rotaryDims = max(2, Int(Float(args.headDim) * args.partialRotaryFactor))
+        self.mropeSection = args.mropeSection
 
         _indexQkProj.wrappedValue = Linear(
             args.hiddenSize, (nHeads + kvHeads) * headDim, bias: false)
@@ -728,7 +754,9 @@ final class Qwen4ExpQSAIndexer: Module {
         let pastLen = cache?.offset ?? 0
         var pos = positionIds
         if pos == nil {
-            let positions = MLXArray(Array(pastLen ..< (pastLen + S)))
+            // Text after an image continues at its position delta.
+            let base = pastLen + (cache?.positionDelta ?? 0)
+            let positions = MLXArray(Array(base ..< (base + S)))
             pos = broadcast(positions.expandedDimensions(axis: 0), to: [B, S])
         }
 
@@ -750,7 +778,8 @@ final class Qwen4ExpQSAIndexer: Module {
             return nil
         }
 
-        query = rotaryAtPositions(query, positions: pos!, theta: ropeTheta, rotaryDims: rotaryDims)
+        query = rotaryAtPositions(
+            query, positions: pos!, theta: ropeTheta, rotaryDims: rotaryDims, sections: mropeSection)
 
         let completeKeyLen = maxCompleteBlocks * compressRatio
         var pooled = rawKeys[0..., 0 ..< completeKeyLen, 0...]
@@ -767,10 +796,15 @@ final class Qwen4ExpQSAIndexer: Module {
                 fullPositionIds, broadcast(blockStarts.expandedDimensions(axis: 0), to: [B, maxCompleteBlocks]),
                 axis: -1)
         }
-        pooled = rotaryAtPositions(pooled, positions: blockPos, theta: ropeTheta, rotaryDims: rotaryDims)
+        pooled = rotaryAtPositions(
+            pooled, positions: blockPos, theta: ropeTheta, rotaryDims: rotaryDims,
+            sections: mropeSection)
 
-        var scores = (query.asType(.float32).matmul(pooled.asType(.float32).transposed(0, 1, 3, 2)))
-            .sum(axis: 1)
+        // Sum over heads of relu(q.k), as mlx-lm and mlx-vlm.
+        var scores = MLX.maximum(
+            query.asType(.float32).matmul(pooled.asType(.float32).transposed(0, 1, 3, 2)),
+            MLXArray(Float(0))
+        ).sum(axis: 1)
         scores = scores / sqrt(Float(headDim))
 
         let queryEnds = MLXArray(Array((pastLen + 1) ... (pastLen + S)))
@@ -819,6 +853,9 @@ final class Qwen4ExpAttention: Module {
     @ModuleInfo(key: "indexer") var indexer: Qwen4ExpQSAIndexer
 
     let rope: RoPELayer
+    let ropeTheta: Float
+    let rotaryDims: Int
+    let mropeSection: [Int]
 
     init(_ args: Qwen4ExpTextConfiguration) {
         let headDim = args.headDim
@@ -840,6 +877,9 @@ final class Qwen4ExpAttention: Module {
         _indexer.wrappedValue = Qwen4ExpQSAIndexer(args)
 
         let ropeDims = Int(Float(headDim) * args.partialRotaryFactor)
+        self.ropeTheta = args.ropeTheta
+        self.rotaryDims = max(1, ropeDims)
+        self.mropeSection = args.mropeSection
         self.rope = initializeRope(
             dims: max(1, ropeDims),
             base: args.ropeTheta,
@@ -893,9 +933,19 @@ final class Qwen4ExpAttention: Module {
         keys = kNorm(keys.reshaped(B, L, kvHeads, -1)).transposed(0, 2, 1, 3)
         values = values.reshaped(B, L, kvHeads, -1).transposed(0, 2, 1, 3)
 
-        let offset = cache?.ropeOffset
-        queries = applyRotaryPosition(rope, to: queries, offset: offset)
-        keys = applyRotaryPosition(rope, to: keys, offset: offset)
+        if let positionIds, positionIds.ndim == 3 {
+            // Image prompt: MRoPE at the (t, h, w) positions [3, B, L].
+            queries = rotaryAtPositions(
+                queries, positions: positionIds, theta: ropeTheta, rotaryDims: rotaryDims,
+                sections: mropeSection)
+            keys = rotaryAtPositions(
+                keys, positions: positionIds, theta: ropeTheta, rotaryDims: rotaryDims,
+                sections: mropeSection)
+        } else {
+            let offset = cache?.ropeOffset
+            queries = applyRotaryPosition(rope, to: queries, offset: offset)
+            keys = applyRotaryPosition(rope, to: keys, offset: offset)
+        }
 
         let output = attentionWithCacheUpdate(
             queries: queries, keys: keys, values: values, cache: cache, scale: scale, mask: attnMask
@@ -1687,23 +1737,24 @@ public class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
-        let mapped = Self.remapWeights(weights, layerCount: languageModel.configuration.hiddenLayers)
+        Self.languageModelWeights(weights, text: languageModel)
+    }
+
+    /// Text weights under `language_model.` in this port's layout; vision keys dropped.
+    /// Shared with the VLM wrapper, which holds the same `language_model` module.
+    public static func languageModelWeights(
+        _ weights: [String: MLXArray], text: Qwen4ExpTextModel
+    ) -> [String: MLXArray] {
+        let mapped = remapWeights(weights, layerCount: text.configuration.hiddenLayers)
         var nested = [String: MLXArray]()
         for (key, value) in mapped {
-            if key.hasPrefix("language_model.") {
-                nested[key] = value
-            } else if key.hasPrefix("lm_head") {
-                nested["language_model." + key] = value
-            } else {
-                nested["language_model." + key] = value
-            }
+            nested[key.hasPrefix("language_model.") ? key : "language_model." + key] = value
         }
-        if languageModel.configuration.tieWordEmbeddings {
+        if text.configuration.tieWordEmbeddings {
             nested["language_model.lm_head.weight"] = nil
         }
-        nested = Self.adaptMlxLmLayout(nested, text: languageModel)
-            ?? Self.canonicalizeRMSNorm(nested)
-        languageModel.attachNativeMtp(from: nested)
+        nested = adaptMlxLmLayout(nested, text: text) ?? canonicalizeRMSNorm(nested)
+        text.attachNativeMtp(from: nested)
         return nested
     }
 

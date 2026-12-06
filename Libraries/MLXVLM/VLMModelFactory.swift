@@ -95,6 +95,8 @@ public enum VLMTypeRegistry {
         "qwen3_5": create(Qwen35Configuration.self, Qwen35.init),
         "qwen3_5_moe": create(Qwen35Configuration.self, Qwen35MoE.init),
         "qwen4_exp": create(Qwen4ExpVLMConfiguration.self, Qwen4Exp.init),
+        // Qwen4-35B-A3B (mlx-community): the qwen4_exp text model plus its ViT.
+        "qwen4_moe": create(Qwen4ExpVLMConfiguration.self, Qwen4Exp.init),
         "idefics3": create(Idefics3Configuration.self, Idefics3.init),
         "gemma3": create(Gemma3Configuration.self, Gemma3.init),
         "gemma4": create(Gemma4Configuration.self, Gemma4.init),

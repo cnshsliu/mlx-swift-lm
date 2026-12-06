@@ -73,6 +73,8 @@ public final class VLMProcessorLoadingRegistry: @unchecked Sendable {
         ModelTypeProcessorResolver(processorTypes: [
             "mistral3": "Mistral3Processor",
             "gemma4_unified": "Gemma4UnifiedProcessor",
+            // Its preprocessor_config.json names no processor_class.
+            "qwen4_moe": "Qwen3VLProcessor",
         ]),
     ])
 
