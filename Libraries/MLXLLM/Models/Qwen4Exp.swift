@@ -1123,6 +1123,12 @@ final class Qwen4ExpShardedEmbedding: Module {
         super.init()
     }
 
+    /// Official FP8 checkpoints keep the n-gram tables as E4M3 bytes (uint8): decode
+    /// only the gathered rows, so the 20 GB of tables stay 1 byte per value.
+    static func decoded(_ rows: MLXArray) -> MLXArray {
+        rows.dtype == .uint8 ? fromFP8(rows, dtype: .bfloat16) : rows
+    }
+
     func callAsFunction(_ indices: MLXArray) -> MLXArray {
         if isPerHead, indices.dim(-1) == shards.count {
             // indices [..., H] carry global ids (head offset included).
@@ -1131,14 +1137,14 @@ final class Qwen4ExpShardedEmbedding: Module {
             heads.reserveCapacity(shards.count)
             for h in 0 ..< shards.count {
                 let ids = local[.ellipsis, h] - Int32(shardOffsets[h])
-                heads.append(shards[h](ids) * weightScale)
+                heads.append(Self.decoded(shards[h](ids)) * weightScale)
             }
             return stacked(heads, axis: -2)
         }
         let shape = indices.shape
         let flat = indices.reshaped([-1]).asType(.int32)
         if flat.size == 0 {
-            return MLXArray.zeros(shape + [dims], dtype: shards[0].weight.dtype)
+            return MLXArray.zeros(shape + [dims], dtype: weightScale.dtype)
         }
         let offs = MLXArray(shardOffsets.map { Int32($0) })
         let ge = expandedDimensions(flat, axis: 1) .>= expandedDimensions(offs, axis: 0)
@@ -1147,10 +1153,10 @@ final class Qwen4ExpShardedEmbedding: Module {
             expandedDimensions(offs, axis: 0), expandedDimensions(shardIdx, axis: 1), axis: 1
         ).reshaped([-1])
         let local = flat - starts
-        var result = MLXArray.zeros([flat.size, dims], dtype: shards[0].weight.dtype)
+        var result = MLXArray.zeros([flat.size, dims], dtype: weightScale.dtype)
         for s in 0 ..< shards.count {
             let mask = shardIdx .== MLXArray(Int32(s))
-            let vals = shards[s](local) * weightScale
+            let vals = Self.decoded(shards[s](local)) * weightScale
             result = MLX.which(expandedDimensions(mask, axis: 1), vals, result)
         }
         return result.reshaped(shape + [dims])
@@ -1745,6 +1751,7 @@ public class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
     public static func languageModelWeights(
         _ weights: [String: MLXArray], text: Qwen4ExpTextModel
     ) -> [String: MLXArray] {
+        let isFP8 = weights.keys.contains { $0.hasSuffix(".weight_scale_inv") }
         let mapped = remapWeights(weights, layerCount: text.configuration.hiddenLayers)
         var nested = [String: MLXArray]()
         for (key, value) in mapped {
@@ -1755,6 +1762,7 @@ public class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
         }
         nested = adaptMlxLmLayout(nested, text: text) ?? canonicalizeRMSNorm(nested)
         text.attachNativeMtp(from: nested)
+        if isFP8 { quantizeRequantizedExperts(text: text, weights: nested) }
         return nested
     }
 
@@ -1767,12 +1775,14 @@ public class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
             {
                 continue
             }
+            var key = rawKey
             if rawKey.contains("ngram_embedding")
                 && (rawKey.hasSuffix("weight_scale") || rawKey.hasSuffix("weightScale"))
             {
-                continue
+                // The FP8 checkpoint's table scale (bf16 [1]); multiplies every row.
+                guard rawValue.size == 1 else { continue }
+                key = String(rawKey.dropLast(rawKey.hasSuffix("weight_scale") ? 12 : 11)) + "weightScale"
             }
-            var key = rawKey
             if key.hasPrefix("model.language_model") {
                 key = key.replacingOccurrences(of: "model.language_model", with: "language_model.model")
             }
@@ -1843,6 +1853,11 @@ public class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
             expertCount += 1
         }
         for projection in ["gate_proj", "up_proj", "down_proj"] {
+            if weights["\(prefix).experts.0.\(projection).weight_scale_inv"] != nil {
+                stackFP8Experts(
+                    prefix: prefix, projection: projection, count: expertCount, weights: &weights)
+                continue
+            }
             for suffix in ["weight", "scales", "biases"] {
                 let first = "\(prefix).experts.0.\(projection).\(suffix)"
                 guard weights[first] != nil else { continue }
@@ -1859,6 +1874,83 @@ public class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
                 }
             }
         }
+    }
+
+    /// Bits and group size the official FP8 experts are requantized to at load.
+    /// 8-bit affine keeps the FP8 precision (E4M3 has 3 mantissa bits) at about the
+    /// same size; dense bf16 experts would need 66 GB.
+    static let fp8ExpertBits = 8
+    static let fp8ExpertGroupSize = 64
+
+    /// Official FP8 layout (`Qwen/Qwen4-35B-A3B-FP8`): per-expert E4M3 weights (loaded
+    /// as uint8) with a 128x128 block `weight_scale_inv` grid. Stack, dequantize
+    /// (`w * scale_inv` per block, as mlx-vlm `_dequantize_fp8_weight`) and requantize
+    /// to affine so the experts run on `gatherQuantizedMM`. Lazy: nothing is evaluated here.
+    static func stackFP8Experts(
+        prefix: String, projection: String, count: Int, weights: inout [String: MLXArray]
+    ) {
+        var raw = [MLXArray]()
+        var scales = [MLXArray]()
+        for expert in 0 ..< count {
+            let base = "\(prefix).experts.\(expert).\(projection)"
+            guard let w = weights.removeValue(forKey: "\(base).weight"),
+                let s = weights.removeValue(forKey: "\(base).weight_scale_inv")
+            else { continue }
+            raw.append(w)
+            scales.append(s)
+        }
+        guard !raw.isEmpty else { return }
+        let dense = dequantizeFP8Blocks(MLX.stacked(raw), scaleInv: MLX.stacked(scales))
+        let (wq, sq, bq) = MLX.quantized(
+            dense, groupSize: fp8ExpertGroupSize, bits: fp8ExpertBits, mode: .affine)
+        // One projection at a time: a single eval over all 123 would hold every
+        // float32 intermediate (about 1 GB each) at once.
+        eval(wq, sq, bq ?? wq)
+        let out = "\(prefix).switch_mlp.\(projection)"
+        weights["\(out).weight"] = wq
+        weights["\(out).scales"] = sq
+        if let bq { weights["\(out).biases"] = bq }
+    }
+
+    /// FP8 checkpoints carry no MLX `quantization` block, so the loader quantizes
+    /// nothing; swap in quantized expert layers wherever sanitize produced `.scales`.
+    /// Call only for FP8 sources: MLX packs also carry `.scales` and get their own
+    /// bits from the `quantization` block.
+    static func quantizeRequantizedExperts(text: Qwen4ExpTextModel, weights: [String: MLXArray]) {
+        guard weights.keys.contains(where: { $0.hasSuffix("switch_mlp.gate_proj.scales") }) else {
+            return
+        }
+        quantize(model: text) { path, module -> (groupSize: Int, bits: Int, mode: QuantizationMode)? in
+            guard module is SwitchLinear, !(module is Quantized),
+                weights["language_model.\(path).scales"] != nil
+            else { return nil }
+            return (fp8ExpertGroupSize, fp8ExpertBits, .affine)
+        }
+    }
+
+    /// `[..., R, C]` E4M3 bytes times a `[..., ceil(R/128), ceil(C/128)]` scale grid, in bf16.
+    static func dequantizeFP8Blocks(_ weight: MLXArray, scaleInv: MLXArray, block: Int = 128)
+        -> MLXArray
+    {
+        let rows = weight.dim(-2)
+        let cols = weight.dim(-1)
+        let lead = Array(weight.shape.dropLast(2))
+        var w = fromFP8(weight, dtype: .bfloat16)
+        let padR = (block - rows % block) % block
+        let padC = (block - cols % block) % block
+        if padR > 0 || padC > 0 {
+            let widths = Array(repeating: IntOrPair(0), count: lead.count) + [IntOrPair((0, padR)), IntOrPair((0, padC))]
+            w = padded(w, widths: widths)
+        }
+        let br = (rows + padR) / block
+        let bc = (cols + padC) / block
+        w = w.reshaped(lead + [br, block, bc, block])
+        let s = scaleInv.asType(.float32).reshaped(lead + [br, 1, bc, 1])
+        w = (w.asType(.float32) * s).reshaped(lead + [br * block, bc * block])
+        if padR > 0 || padC > 0 {
+            w = w[.ellipsis, ..<rows, ..<cols]
+        }
+        return w.asType(.bfloat16)
     }
 
     /// mlx-lm `qwen4_exp` conversions (mlx-community Qwen4-35B-A3B, `qwen4_moe`) differ
