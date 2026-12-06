@@ -404,6 +404,47 @@ public final class QSAKVCache: KVCacheSimple {
     }
 }
 
+// MARK: - Constants
+
+/// Scalar and fill constants reused every decode step. A Swift `Float` mixed with a
+/// bf16 array becomes a float32 scalar plus an `AsType` GPU kernel on every call;
+/// an evaluated cached array is a graph leaf and launches nothing.
+enum Qwen4ExpConst {
+    private struct Key: Hashable {
+        let bits: UInt32
+        let count: Int
+        let dtype: DType
+    }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var cache: [Key: MLXArray] = [:]
+
+    static func scalar(_ value: Float, _ dtype: DType) -> MLXArray {
+        fetch(Key(bits: value.bitPattern, count: 0, dtype: dtype)) { MLXArray(value).asType(dtype) }
+    }
+
+    static func ones(_ count: Int, _ dtype: DType) -> MLXArray {
+        fetch(Key(bits: 0, count: count, dtype: dtype)) { MLXArray.ones([count], dtype: dtype) }
+    }
+
+    private static func fetch(_ key: Key, _ make: () -> MLXArray) -> MLXArray {
+        lock.lock()
+        defer { lock.unlock() }
+        if let hit = cache[key] { return hit }
+        let value = make()
+        eval(value)
+        cache[key] = value
+        return value
+    }
+}
+
+/// GDN decay and beta in one fused kernel (mlx-lm `compute_g` is `mx.compile`d):
+/// g = exp(-exp(A_log) * softplus(a + dt_bias)), beta = sigmoid(b) in float32.
+let qwen4ExpGateBeta: @Sendable ([MLXArray]) -> [MLXArray] = compile(shapeless: true) { xs in
+    let g = exp(-exp(xs[0].asType(.float32)) * softplus(xs[1] + xs[2]))
+    return [g, sigmoid(xs[3]).asType(.float32)]
+}
+
 // MARK: - Norms
 
 final class Qwen4ExpRMSNorm: Module {
@@ -418,18 +459,28 @@ final class Qwen4ExpRMSNorm: Module {
         super.init()
     }
 
+    /// `1 + w` and the unit weight for the grouped norm, built once per weight
+    /// (not per step) so they stay leaves of the decode graph.
+    private var cachedScale: (source: MLXArray, dtype: DType, scale: MLXArray, ones: MLXArray?)?
+
+    private func scale(for dtype: DType) -> (MLXArray, MLXArray?) {
+        if let c = cachedScale, c.source === weight, c.dtype == dtype { return (c.scale, c.ones) }
+        let scale = 1 + weight.asType(dtype)
+        let ones = groupSize.map { Qwen4ExpConst.ones($0, dtype) }
+        eval([scale] + (ones.map { [$0] } ?? []))
+        cachedScale = (weight, dtype, scale, ones)
+        return (scale, ones)
+    }
+
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let dtype = x.dtype
         // mlx-lm qwen4_exp RMSNorm: fast rms_norm accumulates in float32 inside the
         // kernel; `1 + w` is applied in the input dtype.
-        let scale = 1 + weight.asType(dtype)
-        guard let groupSize else { return MLXFast.rmsNorm(x, weight: scale, eps: eps) }
+        let (scale, ones) = scale(for: x.dtype)
+        guard let groupSize, let ones else { return MLXFast.rmsNorm(x, weight: scale, eps: eps) }
         var shape = x.shape
         shape[shape.count - 1] = -1
         shape.append(groupSize)
-        let normed = MLXFast.rmsNorm(
-            x.reshaped(shape), weight: MLXArray.ones([groupSize], dtype: dtype), eps: eps
-        ).reshaped(x.shape)
+        let normed = MLXFast.rmsNorm(x.reshaped(shape), weight: ones, eps: eps).reshaped(x.shape)
         return normed * scale
     }
 }
@@ -448,7 +499,7 @@ final class Qwen4ExpRMSNormGated: Module {
 
     func callAsFunction(_ x: MLXArray, gate: MLXArray) -> MLXArray {
         let dtype = x.dtype
-        let y = MLXFast.rmsNorm(x, weight: weight, eps: eps).asType(.float32)
+        let y = MLXFast.rmsNorm(x, weight: weight, eps: eps)
         var g = gate.asType(.float32)
         if activation == "sigmoid" {
             g = sigmoid(g)
@@ -552,14 +603,15 @@ final class Qwen4ExpGatedDeltaNet: Module {
         // L2 norm via fast rms_norm (mlx-lm normalize_qk): the reference eps is
         // added to sum(x^2); rms_norm adds it to mean(x^2), so scale it by 1/Dk.
         let invScale = pow(Float(headKDim), -0.5)
-        let ones = MLXArray.ones([headKDim], dtype: q.dtype)
+        let ones = Qwen4ExpConst.ones(headKDim, q.dtype)
         let rmsEps = 1e-6 * invScale * invScale
-        q = (invScale * invScale) * MLXFast.rmsNorm(q, weight: ones, eps: rmsEps)
-        k = invScale * MLXFast.rmsNorm(k, weight: ones, eps: rmsEps)
+        q = Qwen4ExpConst.scalar(invScale * invScale, q.dtype) * MLXFast.rmsNorm(q, weight: ones, eps: rmsEps)
+        k = Qwen4ExpConst.scalar(invScale, k.dtype) * MLXFast.rmsNorm(k, weight: ones, eps: rmsEps)
 
         let state = cache?[1]
+        let gb = qwen4ExpGateBeta([aLog, a, dtBias, b])
         let (out, newState) = gatedDeltaUpdate(
-            q: q, k: k, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias, state: state, mask: mask)
+            q: q, k: k, v: v, g: gb[0], beta: gb[1], state: state, mask: mask)
         if let cache {
             cache[1] = newState
         }
@@ -859,7 +911,8 @@ final class Qwen4ExpGatedResidual: Module {
 
     func mixOnly(_ hyperInput: MLXArray) -> MLXArray {
         let normed = hcNorm(hyperInput)
-        var mix = silu(inputMixDown(normed) / Float(hcCount))
+        let down = inputMixDown(normed)
+        var mix = silu(down * Qwen4ExpConst.scalar(1 / Float(hcCount), down.dtype))
         mix = sigmoid(inputMixUp(mix))
         mix = mix.reshaped(mix.shape.dropLast() + [hcCount, hiddenSize])
         let streams = normed.reshaped(normed.shape.dropLast() + [hcCount, hiddenSize])
@@ -884,12 +937,14 @@ final class Qwen4ExpGatedResidual: Module {
         if isInjectFused {
             let down = inputMixDown(normed)
             let lowrank = down.dim(-1) - hcCount
-            var mix = silu(down[.ellipsis, ..<lowrank] / Float(hcCount))
+            let invHc = Qwen4ExpConst.scalar(1 / Float(hcCount), down.dtype)
+            var mix = silu(down[.ellipsis, ..<lowrank] * invHc)
             mix = sigmoid(inputMixUp(mix))
             mix = mix.reshaped(mix.shape.dropLast() + [hcCount, hiddenSize])
             let streams = normed.reshaped(normed.shape.dropLast() + [hcCount, hiddenSize])
             let mixedInput = (mix * streams).mean(axis: -2)
-            return (mixedInput, hyperInput, 2 * sigmoid(down[.ellipsis, lowrank...] / Float(hcCount)))
+            let inject = Qwen4ExpConst.scalar(2, down.dtype) * sigmoid(down[.ellipsis, lowrank...] * invHc)
+            return (mixedInput, hyperInput, inject)
         }
         var mix = silu(inputMixDown(normed) / Float(hcCount))
         mix = sigmoid(inputMixUp(mix))
@@ -1170,8 +1225,9 @@ final class Qwen4ExpPLELayer: Module {
         let values = valueProj(embeddings)
         let queries = normQuery(hiddenStates).reshaped(
             hiddenStates.shape.dropLast() + [hcCount, hiddenSize])
-        var gate = (keys * queries).sum(axis: -1, keepDims: true) / sqrt(Float(hiddenSize))
-        gate = MLX.sign(gate) * sqrt(MLX.maximum(MLX.abs(gate), MLXArray(Float(1e-6)).asType(gate.dtype)))
+        var gate = (keys * queries).sum(axis: -1, keepDims: true)
+            * Qwen4ExpConst.scalar(1 / sqrt(Float(hiddenSize)), queries.dtype)
+        gate = MLX.sign(gate) * sqrt(MLX.maximum(MLX.abs(gate), Qwen4ExpConst.scalar(1e-6, gate.dtype)))
         var gatedValues = sigmoid(gate) * values.expandedDimensions(axis: -2)
         gatedValues = gatedValues.reshaped(hiddenStates.shape)
         var normed = normConv(gatedValues)

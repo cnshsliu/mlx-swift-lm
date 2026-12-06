@@ -282,6 +282,31 @@ func gatedDeltaOps(
 
 // MARK: - Public API
 
+/// Gated delta recurrence with `g` (decay) and `beta` already computed, e.g. by a
+/// model's compiled gate function. Same routing as ``gatedDeltaUpdate(q:k:v:a:b:aLog:dtBias:state:mask:)``.
+public func gatedDeltaUpdate(
+    q: MLXArray,
+    k: MLXArray,
+    v: MLXArray,
+    g: MLXArray,
+    beta: MLXArray,
+    state: MLXArray?,
+    mask: MLXArray? = nil
+) -> (MLXArray, MLXArray) {
+    let B = q.dim(0)
+    let Dk = q.dim(3)
+    let Hv = v.dim(2)
+    let Dv = v.dim(3)
+    var state = state ?? MLXArray.zeros([B, Hv, Dv, Dk], dtype: .float32)
+    if state.dtype != .float32 {
+        state = state.asType(.float32)
+    }
+    if GatedDeltaKernelManager.shared.kernel != nil, Dk % 32 == 0 {
+        return gatedDeltaKernel(q: q, k: k, v: v, g: g, beta: beta, state: state, mask: mask)
+    }
+    return gatedDeltaOps(q: q, k: k, v: v, g: g, beta: beta, state: state, mask: mask)
+}
+
 public func gatedDeltaUpdate(
     q: MLXArray,
     k: MLXArray,
