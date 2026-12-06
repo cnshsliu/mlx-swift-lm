@@ -445,6 +445,70 @@ let qwen4ExpGateBeta: @Sendable ([MLXArray]) -> [MLXArray] = compile(shapeless: 
     return [g, sigmoid(xs[3]).asType(.float32)]
 }
 
+/// Element-wise parts of the hyper connection, compiled into one kernel each for
+/// single-token decode. Shapes are fixed at L == 1, so the traces are not
+/// shapeless and prefill (varying L) keeps the eager path.
+public enum Qwen4ExpFused {
+    typealias Fn = ([MLXArray]) -> [MLXArray]
+
+    /// Tests flip this to compare the compiled decode path against eager ops.
+    nonisolated(unsafe) public static var isEnabled = true
+
+    private struct Key: Hashable {
+        let kind: Int
+        let hc: Int
+        let width: Int
+    }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var cache: [Key: Fn] = [:]
+
+    private static func fetch(_ key: Key, _ make: () -> Fn) -> Fn {
+        lock.lock()
+        defer { lock.unlock() }
+        if let hit = cache[key] { return hit }
+        let fn = make()
+        cache[key] = fn
+        return fn
+    }
+
+    /// down -> [silu(down[..<lowrank] / hc), 2 * sigmoid(down[lowrank...] / hc)]
+    static func gates(hc: Int, lowrank: Int) -> Fn {
+        fetch(Key(kind: 0, hc: hc, width: lowrank)) {
+            compile(inputs: []) { xs in
+                let down = xs[0]
+                let inv = 1 / Float(hc)
+                return [
+                    silu(down[.ellipsis, ..<lowrank] * inv),
+                    2 * sigmoid(down[.ellipsis, lowrank...] * inv),
+                ]
+            }
+        }
+    }
+
+    /// (up, normed) -> mean over streams of sigmoid(up) * normed
+    static func mix(hc: Int, hidden: Int) -> Fn {
+        fetch(Key(kind: 1, hc: hc, width: hidden)) {
+            compile(inputs: []) { xs in
+                let w = sigmoid(xs[0])
+                let lead = Array(w.shape.dropLast())
+                return [(w.reshaped(lead + [hc, hidden]) * xs[1].reshaped(lead + [hc, hidden]))
+                    .mean(axis: -2)]
+            }
+        }
+    }
+
+    /// (hyper, x, inject) -> hyper + x broadcast over streams, scaled per stream
+    static func inject(hc: Int, hidden: Int) -> Fn {
+        fetch(Key(kind: 2, hc: hc, width: hidden)) {
+            compile(inputs: []) { xs in
+                [xs[0] + (xs[1].expandedDimensions(axis: -2) * xs[2].expandedDimensions(axis: -1))
+                    .reshaped(xs[0].shape)]
+            }
+        }
+    }
+}
+
 // MARK: - Norms
 
 final class Qwen4ExpRMSNorm: Module {
@@ -934,6 +998,15 @@ final class Qwen4ExpGatedResidual: Module {
 
     func callAsFunction(_ hyperInput: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
         let normed = hcNorm(hyperInput)
+        if isInjectFused, Qwen4ExpFused.isEnabled, hyperInput.ndim == 3, hyperInput.dim(1) == 1 {
+            // Decode: one compiled kernel for the gates and one for the mix.
+            let down = inputMixDown(normed)
+            let lowrank = down.dim(-1) - hcCount
+            let gates = Qwen4ExpFused.gates(hc: hcCount, lowrank: lowrank)([down])
+            let up = inputMixUp(gates[0])
+            let mixedInput = Qwen4ExpFused.mix(hc: hcCount, hidden: hiddenSize)([up, normed])[0]
+            return (mixedInput, hyperInput, gates[1])
+        }
         if isInjectFused {
             let down = inputMixDown(normed)
             let lowrank = down.dim(-1) - hcCount
@@ -1290,13 +1363,22 @@ public final class Qwen4ExpDecoderLayer: Module {
             branchAttn = selfAttn!(
                 mixedAttn, mask: attentionMask, cache: cache, positionIds: positionIds)
         }
-        h = hyperAttn + (branchAttn.expandedDimensions(axis: -2) * injectAttn.expandedDimensions(axis: -1))
-            .reshaped(hyperAttn.shape)
+        h = Self.inject(hyperAttn, branchAttn, injectAttn, hc: attnHyper.hcCount)
 
         let (mixedMlp, hyperMlp, injectMlp) = mlpHyper(h)
         let branchMlp = mlp(mixedMlp)
-        return hyperMlp + (branchMlp.expandedDimensions(axis: -2) * injectMlp.expandedDimensions(axis: -1))
-            .reshaped(hyperMlp.shape)
+        return Self.inject(hyperMlp, branchMlp, injectMlp, hc: mlpHyper.hcCount)
+    }
+
+    /// hyper + x on every hyper-connection stream, scaled per stream (mlx-lm `_inject`).
+    private static func inject(_ hyper: MLXArray, _ x: MLXArray, _ weights: MLXArray, hc: Int)
+        -> MLXArray
+    {
+        if Qwen4ExpFused.isEnabled, hyper.ndim == 3, hyper.dim(1) == 1, x.dtype == hyper.dtype {
+            return Qwen4ExpFused.inject(hc: hc, hidden: x.dim(-1))([hyper, x, weights])[0]
+        }
+        return hyper + (x.expandedDimensions(axis: -2) * weights.expandedDimensions(axis: -1))
+            .reshaped(hyper.shape)
     }
 }
 
