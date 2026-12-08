@@ -477,6 +477,11 @@ public enum Qwen4ExpFused {
     /// Tests flip this to compare the compiled decode path against eager ops.
     nonisolated(unsafe) public static var isEnabled = true
 
+    /// Longest sequence that takes the compiled kernels: decode (1) and
+    /// speculative verify blocks (DFlash2 / MTP, at most 8 rows). Prefill keeps
+    /// the eager ops. The kernels are shape-polymorphic in the row count.
+    public static let maxRows = 16
+
     private struct Key: Hashable {
         let kind: Int
         let hc: Int
@@ -702,9 +707,49 @@ final class Qwen4ExpGatedDeltaNet: Module {
         if let cache {
             cache[1] = newState
         }
+        if isRecordingSpec {
+            // Rows a partial accept needs to rebuild the recurrent state without
+            // a second trunk forward (DFlash2 verify, `rollbackSpeculation`).
+            lastSpecCapture = SpecCapture(
+                q: q, k: k, v: v, g: gb[0], beta: gb[1], state: state, mask: mask,
+                convInput: convInput)
+        }
 
         let normalized = norm(out, gate: z)
         return outProj(normalized.reshaped(B, S, -1))
+    }
+
+    /// Verify-time GatedDeltaNet inputs. `state` is the recurrent state before
+    /// the verify; `convInput` is `[conv state ++ verify qkv]`.
+    struct SpecCapture {
+        var q: MLXArray
+        var k: MLXArray
+        var v: MLXArray
+        var g: MLXArray
+        var beta: MLXArray
+        var state: MLXArray?
+        var mask: MLXArray?
+        var convInput: MLXArray
+    }
+
+    var isRecordingSpec = false
+    var lastSpecCapture: SpecCapture?
+
+    /// Keep the first `keep` verify rows: rerun the recurrence on them from the
+    /// pre-verify state and slice the conv window that ends at row `keep`.
+    func rollbackSpeculation(cache: ArraysCache, keep: Int, offsetBefore: Int) -> Bool {
+        guard let cap = lastSpecCapture else { return false }
+        let rows = cap.q.dim(1)
+        let window = convKernelSize - 1
+        guard keep >= 1, keep <= rows, cap.convInput.dim(1) == rows + window else { return false }
+        let (_, state) = gatedDeltaUpdate(
+            q: cap.q[0..., ..<keep], k: cap.k[0..., ..<keep], v: cap.v[0..., ..<keep],
+            g: cap.g[0..., ..<keep], beta: cap.beta[0..., ..<keep], state: cap.state,
+            mask: cap.mask.map { $0[0..., ..<keep] })
+        cache[0] = contiguous(cap.convInput[0..., keep ..< (keep + window)])
+        cache[1] = state
+        cache.offset = offsetBefore + keep
+        return true
     }
 }
 
@@ -1048,7 +1093,7 @@ final class Qwen4ExpGatedResidual: Module {
 
     func callAsFunction(_ hyperInput: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
         let normed = hcNorm(hyperInput)
-        if isInjectFused, Qwen4ExpFused.isEnabled, hyperInput.ndim == 3, hyperInput.dim(1) == 1 {
+        if isInjectFused, Qwen4ExpFused.isEnabled, hyperInput.ndim == 3, hyperInput.dim(1) <= Qwen4ExpFused.maxRows {
             // Decode: one compiled kernel for the gates and one for the mix.
             let down = inputMixDown(normed)
             let lowrank = down.dim(-1) - hcCount
@@ -1176,6 +1221,18 @@ final class Qwen4ExpNGramEmbedding: Module {
     @ModuleInfo(key: "ngram_embedding") var ngramEmbedding: Qwen4ExpShardedEmbedding
     let headVocabSizes: [Int]
     let perHeadDim: Int
+    /// Verify recording: `[history before ++ verify ids]` (cache slot 3 input).
+    var isRecordingSpec = false
+    var lastSpecHistory: MLXArray?
+
+    /// Slot 3 after keeping only the first `keep` verify ids.
+    func rollbackSpeculation(cache: ArraysCache, keep: Int, rows: Int) -> Bool {
+        guard let history = lastSpecHistory else { return false }
+        let end = history.dim(1) - (rows - keep)
+        guard end > 0 else { return false }
+        cache[3] = history[0..., max(0, end - contextLen) ..< end].asType(.int64)
+        return true
+    }
 
     /// Switch to one table per head (mlx-lm checkpoint layout). Call before
     /// quantization and weight update.
@@ -1262,6 +1319,7 @@ final class Qwen4ExpNGramEmbedding: Module {
             let histLen = tokenHistory.dim(1)
             cache[3] = tokenHistory[0..., max(0, histLen - contextLen)...].asType(.int64)
         }
+        if isRecordingSpec { lastSpecHistory = tokenHistory }
 
         var shifted = [MLXArray]()
         for shift in 0 ..< ngramSize {
@@ -1342,7 +1400,27 @@ final class Qwen4ExpPLELayer: Module {
         if let cache {
             cache[2] = convInput[0..., (-shortConvStateLen)...]
         }
+        if isRecordingSpec { lastSpecConvInput = convInput }
         return silu(conv1d(convInput))
+    }
+
+    var isRecordingSpec = false {
+        didSet { pleEmbedding.isRecordingSpec = isRecordingSpec }
+    }
+    var lastSpecConvInput: MLXArray?
+
+    /// Slots 2 and 3 after keeping only the first `keep` of `rows` verify rows.
+    func rollbackSpeculation(cache: ArraysCache, keep: Int, rows: Int) -> Bool {
+        guard let convInput = lastSpecConvInput, shortConvStateLen > 0 else { return false }
+        let end = convInput.dim(1) - (rows - keep)
+        guard end >= shortConvStateLen else { return false }
+        cache[2] = contiguous(convInput[0..., (end - shortConvStateLen) ..< end])
+        return pleEmbedding.rollbackSpeculation(cache: cache, keep: keep, rows: rows)
+    }
+
+    func clearSpeculation() {
+        lastSpecConvInput = nil
+        pleEmbedding.lastSpecHistory = nil
     }
 
     func callAsFunction(
@@ -1407,11 +1485,29 @@ public final class Qwen4ExpDecoderLayer: Module {
         cache: KVCache?,
         positionIds: MLXArray?
     ) -> MLXArray {
+        forward(
+            hiddenStates, inputIds: inputIds, attentionMask: attentionMask, ssmMask: ssmMask,
+            cache: cache, positionIds: positionIds, attentionInputSink: nil)
+    }
+
+    /// `attentionInputSink` receives this layer's mixed attention input `[B, L, D]`
+    /// (after PLE). DFlash2 drafters for Qwen4 MoE are trained on that feature of
+    /// layer `id + 1` for a capture id `id` (oMLX `qwen4_exp/language.py`).
+    func forward(
+        _ hiddenStates: MLXArray,
+        inputIds: MLXArray,
+        attentionMask: MLXFast.ScaledDotProductAttentionMaskMode,
+        ssmMask: MLXArray?,
+        cache: KVCache?,
+        positionIds: MLXArray?,
+        attentionInputSink: ((MLXArray) -> Void)?
+    ) -> MLXArray {
         var h = hiddenStates
         if let ple {
             h = h + ple(h, inputIds: inputIds, cache: cache as? ArraysCache, mask: ssmMask)
         }
         let (mixedAttn, hyperAttn, injectAttn) = attnHyper(h)
+        attentionInputSink?(mixedAttn)
         let branchAttn: MLXArray
         if isLinear {
             branchAttn = linearAttn!(mixedAttn, mask: ssmMask, cache: cache as? ArraysCache)
@@ -1430,7 +1526,7 @@ public final class Qwen4ExpDecoderLayer: Module {
     private static func inject(_ hyper: MLXArray, _ x: MLXArray, _ weights: MLXArray, hc: Int)
         -> MLXArray
     {
-        if Qwen4ExpFused.isEnabled, hyper.ndim == 3, hyper.dim(1) == 1, x.dtype == hyper.dtype {
+        if Qwen4ExpFused.isEnabled, hyper.ndim == 3, hyper.dim(1) <= Qwen4ExpFused.maxRows, x.dtype == hyper.dtype {
             return Qwen4ExpFused.inject(hc: hc, hidden: x.dim(-1))([hyper, x, weights])[0]
         }
         return hyper + (x.expandedDimensions(axis: -2) * weights.expandedDimensions(axis: -1))
@@ -1500,6 +1596,90 @@ public final class Qwen4ExpTextModelInner: Module {
             )
         }
         return hidden
+    }
+
+    /// DFlash2 verify forward. Returns the final mixed hidden `[B, L, D]` and the
+    /// drafter context `[B, L, taps * D]`. Tap id `t` is the mixed attention input
+    /// of layer `t + 1` (after its PLE), the feature Qwen4 MoE drafters train on;
+    /// the last layer's tap is the final mixed output. Taps keep `tapLayerIds` order.
+    public func dflashForward(
+        _ inputs: MLXArray, cache: [KVCache?]?, tapLayerIds: [Int]
+    ) -> (mixed: MLXArray, fused: MLXArray) {
+        var tokens = inputs
+        if tokens.ndim == 1 {
+            tokens = tokens.expandedDimensions(axis: 0)
+        }
+        var hidden = tiled(embedTokens(tokens), repetitions: [1, 1, args.hcCount])
+        var cacheArray = cache
+        if cacheArray == nil {
+            cacheArray = Array(repeating: nil as KVCache?, count: layers.count)
+        }
+        let faMask = createAttentionMask(h: hidden, cache: cacheArray?[faIdx])
+        let ssmMask = (cacheArray?[ssmIdx] as? ArraysCache)?.makeMask(N: hidden.dim(1))
+        var captured: [Int: MLXArray] = [:]
+        let wanted = Set(tapLayerIds)
+        for (i, layer) in layers.enumerated() {
+            let attnMask: MLXFast.ScaledDotProductAttentionMaskMode =
+                layer.isLinear ? .none : faMask
+            let sink: ((MLXArray) -> Void)? =
+                wanted.contains(i - 1) ? { captured[i - 1] = $0 } : nil
+            hidden = layer.forward(
+                hidden, inputIds: tokens, attentionMask: attnMask,
+                ssmMask: layer.isLinear ? ssmMask : nil,
+                cache: cacheArray?[i], positionIds: nil, attentionInputSink: sink)
+        }
+        let mixed = mixer.mixOnly(hidden)
+        if wanted.contains(layers.count - 1) {
+            captured[layers.count - 1] = mixed
+        }
+        let parts = tapLayerIds.compactMap { captured[$0] }
+        let fused: MLXArray
+        if parts.isEmpty {
+            fused = mixed
+        } else if parts.count == 1 {
+            fused = parts[0]
+        } else {
+            fused = concatenated(parts, axis: -1)
+        }
+        return (mixed, fused)
+    }
+
+    /// Record GatedDeltaNet and PLE verify inputs on the next forward, so
+    /// `dflashRollback` can keep a prefix without replaying the trunk.
+    public func dflashSetRecording(_ on: Bool) {
+        for layer in layers {
+            layer.linearAttn?.isRecordingSpec = on
+            layer.ple?.isRecordingSpec = on
+            if !on {
+                layer.linearAttn?.lastSpecCapture = nil
+                layer.ple?.clearSpeculation()
+            }
+        }
+    }
+
+    /// Keep the first `keep` of `rows` verify rows. `offsetsBefore[i]` is cache i's
+    /// offset before the verify. Returns false when any layer lacks a capture;
+    /// the caller then restores its snapshot and replays.
+    public func dflashRollback(
+        cache: [KVCache], keep: Int, rows: Int, offsetsBefore: [Int]
+    ) -> Bool {
+        guard keep < rows else { return true }
+        for (i, (layer, c)) in zip(layers, cache).enumerated() {
+            if let arrays = c as? ArraysCache {
+                if let gdn = layer.linearAttn,
+                   !gdn.rollbackSpeculation(cache: arrays, keep: keep, offsetBefore: offsetsBefore[i])
+                {
+                    return false
+                }
+                if let ple = layer.ple, !ple.rollbackSpeculation(cache: arrays, keep: keep, rows: rows) {
+                    return false
+                }
+                if layer.linearAttn == nil { arrays.offset = offsetsBefore[i] + keep }
+            } else {
+                _ = c.trim(rows - keep)
+            }
+        }
+        return true
     }
 }
 
@@ -1639,7 +1819,7 @@ public class Qwen4ExpTextModel: Module, LLMModel, KVCacheDimensionProvider {
             weights["lm_head.weight"] = nil
         }
         weights = Qwen4ExpModel.adaptMlxLmLayout(weights, text: self)
-            ?? Qwen4ExpModel.canonicalizeRMSNorm(weights)
+            ?? Qwen4ExpModel.fuseInjectIfUniform(Qwen4ExpModel.canonicalizeRMSNorm(weights), text: self)
         attachNativeMtp(from: weights)
         return weights
     }
@@ -1714,6 +1894,37 @@ extension Qwen4ExpTextModel: LoRAModel {
     public var loraLayers: [Module] { model.layers }
 }
 
+/// DFlash2 hooks (NovaMLX `DFlashHooks`). Logits come from the final mixed hidden.
+extension Qwen4ExpTextModel {
+    public var dflashEmbedding: Embedding { model.embedTokens }
+
+    public func dflashLmHead(_ hidden: MLXArray) -> MLXArray {
+        if let lmHead {
+            return lmHead(hidden)
+        }
+        return model.embedTokens.asLinear(hidden)
+    }
+
+    public func dflashVerify(
+        _ tokens: MLXArray, cache: [KVCache]?, tapLayerIds: [Int]
+    ) -> (logits: MLXArray, fused: MLXArray) {
+        let ids = tokens.ndim == 1 ? tokens.reshaped(1, -1) : tokens
+        let typed: [KVCache?]? = cache.map { $0.map { Optional($0) } }
+        let (mixed, fused) = model.dflashForward(ids, cache: typed, tapLayerIds: tapLayerIds)
+        return (dflashLmHead(mixed), fused)
+    }
+
+    public func dflashSetRecording(_ on: Bool) { model.dflashSetRecording(on) }
+
+    public func dflashRollback(cache: [KVCache], keep: Int, rows: Int, offsetsBefore: [Int]) -> Bool {
+        model.dflashRollback(cache: cache, keep: keep, rows: rows, offsetsBefore: offsetsBefore)
+    }
+}
+
+extension Qwen4ExpModel {
+    public var dflashText: Qwen4ExpTextModel { languageModel }
+}
+
 public class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
@@ -1760,7 +1971,8 @@ public class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
         if text.configuration.tieWordEmbeddings {
             nested["language_model.lm_head.weight"] = nil
         }
-        nested = adaptMlxLmLayout(nested, text: text) ?? canonicalizeRMSNorm(nested)
+        nested = adaptMlxLmLayout(nested, text: text)
+            ?? fuseInjectIfUniform(canonicalizeRMSNorm(nested), text: text)
         text.attachNativeMtp(from: nested)
         if isFP8 { quantizeRequantizedExperts(text: text, weights: nested) }
         return nested
@@ -1990,6 +2202,7 @@ public class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
         // `input_mix_weight_down` [lowrank + hc, in] carries block inject in its last
         // hc rows. Keep it fused (one matmul, as mlx-lm does) when every layer has it.
         let lowrank = args.hcLowrank
+        out = fuseSeparateBlockInject(out, lowrank: lowrank)
         let fusedDowns = out.filter { $0.key.hasSuffix("_hyper_connection.input_mix_weight_down.weight") }
         if !fusedDowns.isEmpty, fusedDowns.values.allSatisfy({ $0.dim(0) == lowrank + args.hcCount }) {
             for layer in text.model.layers {
@@ -2007,6 +2220,55 @@ public class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
             // whole residual stream to float32.
             let filled = key.hasSuffix("weightScale") ? value.asType(floatType) : value
             if out[modelPrefix + key] == nil { out[modelPrefix + key] = filled }
+        }
+        return out
+    }
+
+    /// Fuse separate block-inject weights (oQ layout) and switch every trunk
+    /// layer to the fused module tree, only when all 2 × layers pairs fused.
+    static func fuseInjectIfUniform(
+        _ weights: [String: MLXArray], text: Qwen4ExpTextModel
+    ) -> [String: MLXArray] {
+        let lowrank = text.configuration.hcLowrank
+        let hc = text.configuration.hcCount
+        let fused = fuseSeparateBlockInject(weights, lowrank: lowrank)
+        let downs = fused.filter {
+            $0.key.hasSuffix("_hyper_connection.input_mix_weight_down.weight") && !$0.key.contains("mtp.")
+        }
+        guard downs.count == 2 * text.model.layers.count,
+              downs.values.allSatisfy({ $0.dim(0) == lowrank + hc })
+        else { return weights }
+        for layer in text.model.layers {
+            layer.attnHyper.useFusedInject(lowrank: lowrank)
+            layer.mlpHyper.useFusedInject(lowrank: lowrank)
+        }
+        return fused
+    }
+
+    /// oMLX oQ quants keep `block_inject_weight` as its own Linear. When it and
+    /// `input_mix_weight_down` share bits and group size, stack them into the
+    /// mlx-lm fused layout (inject rows last) so decode takes the compiled path:
+    /// one matmul for both, then the fused gate kernel. Mismatched quant leaves
+    /// the weights alone.
+    static func fuseSeparateBlockInject(
+        _ weights: [String: MLXArray], lowrank: Int
+    ) -> [String: MLXArray] {
+        var out = weights
+        let suffix = "_hyper_connection.block_inject_weight.weight"
+        for key in weights.keys where key.hasSuffix(suffix) && !key.contains("mtp.") {
+            let base = String(key.dropLast("block_inject_weight.weight".count))
+            let down = base + "input_mix_weight_down."
+            let inject = base + "block_inject_weight."
+            guard let dw = weights[down + "weight"], let iw = weights[key], dw.dim(0) == lowrank,
+                  dw.dim(-1) == iw.dim(-1), dw.dtype == iw.dtype
+            else { continue }
+            let ds = weights[down + "scales"], isc = weights[inject + "scales"]
+            let db = weights[down + "biases"], ib = weights[inject + "biases"]
+            guard (ds == nil) == (isc == nil), ds == nil || ds!.dim(-1) == isc!.dim(-1) else { continue }
+            out[down + "weight"] = concatenated([dw, iw], axis: 0)
+            if let ds, let isc { out[down + "scales"] = concatenated([ds, isc], axis: 0) }
+            if let db, let ib { out[down + "biases"] = concatenated([db, ib], axis: 0) }
+            for part in ["weight", "scales", "biases"] { out[inject + part] = nil }
         }
         return out
     }

@@ -236,6 +236,11 @@ public class Qwen4Exp: Module, VLMModel, KVCacheDimensionProvider {
     }
 }
 
+extension Qwen4Exp {
+    /// Text backbone for DFlash2 taps (NovaMLX `DFlashHooks`).
+    public var dflashText: Qwen4ExpTextModel { languageModel }
+}
+
 extension Qwen4Exp: MtpTarget, MtpDrafter {
     public var mtpBlockSize: Int { languageModel.mtpBlockSize }
 
