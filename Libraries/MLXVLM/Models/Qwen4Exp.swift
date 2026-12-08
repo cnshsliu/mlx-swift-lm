@@ -70,6 +70,8 @@ public class Qwen4Exp: Module, VLMModel, KVCacheDimensionProvider {
 
     public var loraLayers: [Module] { languageModel.model.layers }
 
+    public func prepare() throws { try languageModel.prepare() }
+
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
         try languageModel.newCache(parameters: parameters)
     }

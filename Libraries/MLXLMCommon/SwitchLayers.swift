@@ -228,6 +228,9 @@ public class SwitchGLU: Module {
     }
 
     public func callAsFunction(_ x: MLXArray, _ indices: MLXArray) -> MLXArray {
+        if let fused = fusedGateUp {
+            return fusedForward(x, indices, gateUp: fused)
+        }
         var projected = projectExperts(x, indices)
 
         if let inverseOrder = projected.inverseOrder {
@@ -236,6 +239,80 @@ public class SwitchGLU: Module {
         }
 
         return MLX.squeezed(projected.output, axis: -2)
+    }
+
+    /// Gate and up stacked into one expert stack `[E, 2·hidden, input]`, built after
+    /// load by ``fuseGateUp()``. Affine rows quantize independently, so one gather
+    /// over the stack is bit-identical to the two calls and saves a launch per layer.
+    /// Not a registered child: weights and quantization keep the checkpoint layout.
+    public private(set) var fusedGateUp: QuantizedSwitchLinear?
+
+    /// Stack quantized gate/up when they share format. Returns whether it fused.
+    @discardableResult
+    public func fuseGateUp() -> Bool {
+        guard fusedGateUp == nil,
+              let gate = gateProj as? QuantizedSwitchLinear,
+              let up = upProj as? QuantizedSwitchLinear,
+              gate.bias == nil, up.bias == nil,
+              gate.bits == up.bits, gate.groupSize == up.groupSize, gate.mode == up.mode,
+              (gate.biases == nil) == (up.biases == nil),
+              activationProduct != nil
+        else { return false }
+        let weight = concatenated([gate.weight, up.weight], axis: -2)
+        let scales = concatenated([gate.scales, up.scales], axis: -2)
+        let biases = gate.biases.map { concatenated([$0, up.biases!], axis: -2) }
+        eval(weight, scales, biases ?? scales)
+        fusedGateUp = QuantizedSwitchLinear(
+            inputDims: inputDims, outputDims: 2 * hiddenDims, numExperts: numExperts,
+            weight: weight, scales: scales, biases: biases,
+            groupSize: gate.groupSize, bits: gate.bits, mode: gate.mode)
+        // Drop the separate copies; the stacked arrays now own the bytes.
+        for (key, proj) in [("gate_proj", gate), ("up_proj", up)] {
+            let stub = QuantizedSwitchLinear(
+                inputDims: inputDims, outputDims: hiddenDims, numExperts: 1,
+                weight: MLXArray.zeros([1, 1, 1], dtype: proj.weight.dtype),
+                scales: MLXArray.zeros([1, 1, 1], dtype: proj.scales.dtype),
+                biases: proj.biases.map { MLXArray.zeros([1, 1, 1], dtype: $0.dtype) },
+                groupSize: proj.groupSize, bits: proj.bits, mode: proj.mode)
+            update(modules: ModuleChildren.unflattened([key: stub]))
+        }
+        return true
+    }
+
+    private func fusedForward(
+        _ x: MLXArray, _ indices: MLXArray, gateUp: QuantizedSwitchLinear
+    ) -> MLXArray {
+        let topK = indices.dim(-1)
+        let rows = indices.size / max(topK, 1)
+        if MoEVerifyGather.isEnabled, rows > 1, rows <= MoEVerifyGatherKernels.maxRows,
+           let down = downProj as? QuantizedSwitchLinear, down.bias == nil,
+           MoEVerifyGather.supported(gateUp, dtype: x.dtype),
+           MoEVerifyGather.supported(down, dtype: x.dtype)
+        {
+            // Verify block: expert-grouped mat-vecs, bit-identical to gather_qmm.
+            let flatX = x.reshaped(rows, x.dim(-1))
+            let pairs = indices.reshaped(rows * topK).asType(.uint32)
+            let order = MoEVerifyGather.pairOrder(pairs)
+            let both = MoEVerifyGather.gatherQMV(gateUp, x: flatX, rhs: pairs, pairsPerRow: topK, order: order)
+            let parts = MLX.split(both, parts: 2, axis: -1)
+            let out = MoEVerifyGather.gatherQMV(
+                down, x: activationProduct!(parts[0], parts[1]), rhs: pairs, pairsPerRow: 1, order: order)
+            return out.reshaped(indices.shape + [out.dim(-1)])
+        }
+        var x = MLX.expandedDimensions(x, axes: [-2, -3])
+        let doSort = indices.size >= 64
+        var idx = indices
+        var inverseOrder = MLXArray()
+        if doSort {
+            (x, idx, inverseOrder) = gatherSort(x: x, indices: indices)
+        }
+        let both = gateUp(x, idx, sortedIndices: doSort)
+        let parts = MLX.split(both, parts: 2, axis: -1)
+        x = downProj(activationProduct!(parts[0], parts[1]), idx, sortedIndices: doSort)
+        if doSort {
+            x = scatterUnsort(x: x, invOrder: inverseOrder, shape: indices.shape)
+        }
+        return MLX.squeezed(x, axis: -2)
     }
 
     /// Project and combine selected experts, directly reducing sorted

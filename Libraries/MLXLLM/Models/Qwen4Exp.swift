@@ -537,6 +537,27 @@ public enum Qwen4ExpFused {
     }
 }
 
+/// Commit decoder layers to the GPU while later layers' graphs are still being
+/// built (decode and verify rows only), as oMLX's `_EAGER_DISPATCH`: the first
+/// `warmup` layers one by one, then every `every`-th. Scheduling only; outputs
+/// are unchanged. `NOVAMLX_QWEN4_EAGER=0` turns it off.
+public enum Qwen4ExpEagerDispatch {
+    nonisolated(unsafe) public static var isEnabled =
+        ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_EAGER"] != "0"
+    static let maxRows = 64
+    nonisolated(unsafe) public static var warmup =
+        Int(ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_EAGER_WARMUP"] ?? "") ?? 6
+    nonisolated(unsafe) public static var every =
+        max(1, Int(ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_EAGER_EVERY"] ?? "") ?? 3)
+
+    static func maybeDispatch(_ hidden: MLXArray, layer: Int) {
+        guard isEnabled, hidden.dim(0) * hidden.dim(1) <= maxRows else { return }
+        if layer < warmup || layer % every == 0 {
+            asyncEval(hidden)
+        }
+    }
+}
+
 // MARK: - Norms
 
 final class Qwen4ExpRMSNorm: Module {
@@ -1594,6 +1615,7 @@ public final class Qwen4ExpTextModelInner: Module {
                 cache: cacheArray?[i],
                 positionIds: positionIds
             )
+            Qwen4ExpEagerDispatch.maybeDispatch(hidden, layer: i)
         }
         return hidden
     }
@@ -1627,6 +1649,7 @@ public final class Qwen4ExpTextModelInner: Module {
                 hidden, inputIds: tokens, attentionMask: attnMask,
                 ssmMask: layer.isLinear ? ssmMask : nil,
                 cache: cacheArray?[i], positionIds: nil, attentionInputSink: sink)
+            Qwen4ExpEagerDispatch.maybeDispatch(hidden, layer: i)
         }
         let mixed = mixer.mixOnly(hidden)
         if wanted.contains(layers.count - 1) {
@@ -1801,6 +1824,14 @@ public class Qwen4ExpTextModel: Module, LLMModel, KVCacheDimensionProvider {
         return out
     }
 
+    /// Stack each MoE layer's quantized gate/up experts into one gather
+    /// (oMLX `qwen35_moe_gate_up`): one fewer launch per layer per step.
+    /// `NOVAMLX_QWEN4_FUSE_GATE_UP=0` keeps the checkpoint layout.
+    public func prepare() throws {
+        guard ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_FUSE_GATE_UP"] != "0" else { return }
+        for layer in model.layers { layer.mlp.switchMLP.fuseGateUp() }
+    }
+
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
         model.layers.map { layer in
             if layer.isLinear {
@@ -1948,6 +1979,8 @@ public class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
     public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
         languageModel(inputs, cache: cache)
     }
+
+    public func prepare() throws { try languageModel.prepare() }
 
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
         try languageModel.newCache(parameters: parameters)
@@ -2336,5 +2369,49 @@ extension Qwen4ExpModel: MtpTarget, MtpDrafter {
 
     public func mtpNewCache(parameters: GenerateParameters?) -> [KVCache] {
         languageModel.mtpNewCache(parameters: parameters)
+    }
+}
+
+// MARK: - Profiling (tests only)
+
+/// Times each part of one decoder pass at `rows` rows on random inputs. Each part
+/// is evaluated on its own, so the sum is above a fused forward: compare parts,
+/// not totals.
+public enum Qwen4ExpProfiling {
+    public static func profileBlocks(_ text: Qwen4ExpTextModel, rows: Int) -> String {
+        let args = text.configuration
+        let d = args.hiddenSize
+        let hc = args.hcCount
+        let dtype = (text.model.embedTokens as? QuantizedEmbedding)?.scales.dtype ?? .bfloat16
+        func time(_ n: Int = 30, _ f: () -> MLXArray) -> Double {
+            for _ in 0 ..< 5 { eval(f()) }
+            let t0 = Date()
+            for _ in 0 ..< n { eval(f()) }
+            return Date().timeIntervalSince(t0) / Double(n) * 1000
+        }
+        let stream = MLXRandom.normal([1, rows, hc * d]).asType(dtype)
+        let mixed = MLXRandom.normal([1, rows, d]).asType(dtype)
+        let ids = MLXArray((0 ..< rows).map { Int32(1000 + $0) }).reshaped(1, rows)
+        var gdn = 0.0, attn = 0.0, moe = 0.0, hcIn = 0.0, ple = 0.0
+        var nGdn = 0, nAttn = 0
+        for layer in text.model.layers {
+            hcIn += time { layer.attnHyper(stream).0 } + time { layer.mlpHyper(stream).0 }
+            moe += time { layer.mlp(mixed) }
+            if let gd = layer.linearAttn {
+                let c = ArraysCache(size: 4)
+                gdn += time { gd(mixed, mask: nil, cache: c) }
+                nGdn += 1
+            } else if let sa = layer.selfAttn {
+                attn += time { sa(mixed, mask: .causal, cache: nil, positionIds: nil) }
+                nAttn += 1
+            }
+            if let p = layer.ple {
+                ple += time { p(stream, inputIds: ids, cache: nil, mask: nil) }
+            }
+        }
+        let head = time { text.dflashLmHead(mixed) }
+        let fmt = { (x: Double) in String(format: "%.2f", x) }
+        return "rows=\(rows) hc=\(fmt(hcIn))ms moe=\(fmt(moe))ms gdn(\(nGdn))=\(fmt(gdn))ms "
+            + "attn(\(nAttn))=\(fmt(attn))ms ple=\(fmt(ple))ms lm_head=\(fmt(head))ms"
     }
 }
