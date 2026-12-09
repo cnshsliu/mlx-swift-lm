@@ -1056,11 +1056,43 @@ final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
         if normTopkProb {
             scores = scores / scores.sum(axis: -1, keepDims: true)
         }
+        // Decode and short verify windows (≤ 16 rows): two fused launches, one-token
+        // arithmetic per row, so a verified row equals that token's decode step.
+        if let fused = fusedWeights, x.size / x.dim(-1) <= MoERoutedDecode.maxRows,
+           let y = MoERoutedDecode.run(
+               fused, x: x.reshaped(-1, x.dim(-1)), inds: inds.reshaped(-1, topK),
+               scores: scores.reshaped(-1, topK))
+        {
+            return y.reshaped(x.shape)
+        }
         let y = switchMLP(x, inds)
         let combined = (y * scores[.ellipsis, .newAxis]).sum(axis: -2)
         var sharedY = sharedExpert(x)
         sharedY = sigmoid(sharedExpertGate(x)) * sharedY
         return combined + sharedY
+    }
+
+    /// Set by ``prepareFusedRouting()`` once gate/up are fused and every weight
+    /// is affine quantized.
+    private(set) var fusedWeights: MoERoutedDecode.Weights?
+
+    /// Tests: swap the fused weights (nil runs the composed path). Returns the old value.
+    func fusedWeightsForTest(_ value: MoERoutedDecode.Weights?) -> MoERoutedDecode.Weights? {
+        let old = fusedWeights
+        fusedWeights = value
+        return old
+    }
+
+    func prepareFusedRouting() {
+        guard MoERoutedDecode.isEnabled, let gateUp = switchMLP.fusedGateUp,
+              let down = switchMLP.downProj as? QuantizedSwitchLinear,
+              let sg = sharedExpert.gateProj as? QuantizedLinear,
+              let su = sharedExpert.upProj as? QuantizedLinear,
+              let sd = sharedExpert.downProj as? QuantizedLinear,
+              let eg = sharedExpertGate as? QuantizedLinear
+        else { return }
+        fusedWeights = MoERoutedDecode.Weights(
+            gateUp: gateUp, down: down, sharedGate: sg, sharedUp: su, sharedDown: sd, expertGate: eg)
     }
 }
 
@@ -1829,7 +1861,10 @@ public class Qwen4ExpTextModel: Module, LLMModel, KVCacheDimensionProvider {
     /// `NOVAMLX_QWEN4_FUSE_GATE_UP=0` keeps the checkpoint layout.
     public func prepare() throws {
         guard ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_FUSE_GATE_UP"] != "0" else { return }
-        for layer in model.layers { layer.mlp.switchMLP.fuseGateUp() }
+        for layer in model.layers {
+            layer.mlp.switchMLP.fuseGateUp()
+            layer.mlp.prepareFusedRouting()
+        }
     }
 
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
@@ -2413,5 +2448,39 @@ public enum Qwen4ExpProfiling {
         let fmt = { (x: Double) in String(format: "%.2f", x) }
         return "rows=\(rows) hc=\(fmt(hcIn))ms moe=\(fmt(moe))ms gdn(\(nGdn))=\(fmt(gdn))ms "
             + "attn(\(nAttn))=\(fmt(attn))ms ple=\(fmt(ple))ms lm_head=\(fmt(head))ms"
+    }
+}
+
+extension Qwen4ExpProfiling {
+    /// Fused routed-experts output vs the composed path on layer `layer`'s real
+    /// weights, for `rows` random rows. Returns max |difference| and equality.
+    public static func compareFusedMoE(_ text: Qwen4ExpTextModel, layer: Int, rows: Int)
+        -> (equal: Bool, maxDiff: Float)
+    {
+        let moe = text.model.layers[layer].mlp
+        let x = (MLXRandom.normal([1, rows, text.configuration.hiddenSize]) * 0.3)
+            .asType(moe.fusedWeights?.gateUp.scales.dtype ?? .bfloat16)
+        MoERoutedDecode.isEnabled = true
+        let fused = moe(x)
+        MoERoutedDecode.isEnabled = false
+        let saved = moe.fusedWeightsForTest(nil)
+        let composed = moe(x)
+        _ = moe.fusedWeightsForTest(saved)
+        MoERoutedDecode.isEnabled = true
+        eval(fused, composed)
+        let diff = abs(fused.asType(.float32) - composed.asType(.float32)).max().item(Float.self)
+        return (MLX.arrayEqual(fused, composed).item(Bool.self), diff)
+    }
+
+    /// Row-exactness: each row of a fused `rows`-row call equals a fused one-row
+    /// call on that row (what decode computes for the token).
+    public static func fusedMoERowExact(_ text: Qwen4ExpTextModel, layer: Int, rows: Int) -> Bool {
+        let moe = text.model.layers[layer].mlp
+        let x = (MLXRandom.normal([1, rows, text.configuration.hiddenSize]) * 0.3)
+            .asType(moe.fusedWeights?.gateUp.scales.dtype ?? .bfloat16)
+        let block = moe(x)
+        let single = concatenated((0 ..< rows).map { moe(x[0..., $0 ..< ($0 + 1), 0...]) }, axis: 1)
+        eval(block, single)
+        return MLX.arrayEqual(block, single).item(Bool.self)
     }
 }
