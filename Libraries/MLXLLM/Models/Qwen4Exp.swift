@@ -692,6 +692,16 @@ final class Qwen4ExpGatedDeltaNet: Module {
         let b = inProjB(inputs)
         let a = inProjA(inputs)
 
+        if mask == nil,
+           Qwen4GDNStepFused.supports(
+               batch: B, rows: S, dtype: inputs.dtype, headKDim: headKDim, headVDim: headVDim,
+               convKernel: convKernelSize),
+           conv1d.weight.dtype == inputs.dtype, norm.activation == "sigmoid",
+           cache?[1].map({ $0.dtype == .float32 }) ?? true
+        {
+            return fusedStep(qkv: qkv, z: z, b: b, a: a, cache: cache)
+        }
+
         let convState: MLXArray
         if let cacheState = cache?[0] {
             convState = cacheState
@@ -733,26 +743,61 @@ final class Qwen4ExpGatedDeltaNet: Module {
         if isRecordingSpec {
             // Rows a partial accept needs to rebuild the recurrent state without
             // a second trunk forward (DFlash2 verify, `rollbackSpeculation`).
-            lastSpecCapture = SpecCapture(
-                q: q, k: k, v: v, g: gb[0], beta: gb[1], state: state, mask: mask,
-                convInput: convInput)
+            lastSpecCapture = SpecCapture(convInput: convInput) { keep in
+                gatedDeltaUpdate(
+                    q: q[0..., ..<keep], k: k[0..., ..<keep], v: v[0..., ..<keep],
+                    g: gb[0][0..., ..<keep], beta: gb[1][0..., ..<keep], state: state,
+                    mask: mask.map { $0[0..., ..<keep] }).1
+            }
         }
 
         let normalized = norm(out, gate: z)
         return outProj(normalized.reshaped(B, S, -1))
     }
 
-    /// Verify-time GatedDeltaNet inputs. `state` is the recurrent state before
-    /// the verify; `convInput` is `[conv state ++ verify qkv]`.
+    /// Verify-time GatedDeltaNet inputs. `convInput` is `[conv state ++ verify
+    /// qkv]`; `stateAfter(keep)` rebuilds the recurrent state after the first
+    /// `keep` verify rows from the pre-verify state.
     struct SpecCapture {
-        var q: MLXArray
-        var k: MLXArray
-        var v: MLXArray
-        var g: MLXArray
-        var beta: MLXArray
-        var state: MLXArray?
-        var mask: MLXArray?
         var convInput: MLXArray
+        var stateAfter: (Int) -> MLXArray
+    }
+
+    /// One fused launch for conv, SiLU, split, q/k norms, gates, recurrence and
+    /// gated norm (decode and verify rows, `Qwen4GDNStepFused`).
+    private func fusedStep(
+        qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray, cache: ArraysCache?
+    ) -> MLXArray {
+        let dtype = qkv.dtype
+        let S = qkv.dim(1)
+        let convState = cache?[0] ?? MLXArray.zeros([1, convKernelSize - 1, convDim], dtype: dtype)
+        let state = cache?[1] ?? MLXArray.zeros([1, numVHeads, headVDim, headKDim], dtype: .float32)
+        let qScale = Qwen4ExpConst.scalar(pow(Float(headKDim), -0.5), dtype)
+        let eps = Qwen4ExpConst.scalar(norm.eps, .float32)
+        let (convW, aLog, dtBias, normW) = (conv1d.weight, aLog, dtBias, norm.weight)
+        let (hk, hv, dk, dv) = (numKHeads, numVHeads, headKDim, headVDim)
+        let r = Qwen4GDNStepFused.step(
+            qkv: qkv, z: z, b: b, a: a, convState: convState, convWeight: convW, qScale: qScale,
+            aLog: aLog, dtBias: dtBias, state: state, normWeight: normW, eps: eps,
+            hk: hk, hv: hv, dk: dk, dv: dv)
+        if let cache {
+            cache[0] = r.convState
+            cache[1] = r.state
+            cache.offset += S
+        }
+        if isRecordingSpec {
+            // Row t's arithmetic does not depend on the block length, so the
+            // fused step on the first `keep` rows gives the state after row keep-1.
+            lastSpecCapture = SpecCapture(convInput: r.window) { keep in
+                Qwen4GDNStepFused.step(
+                    qkv: qkv[0..., ..<keep], z: z[0..., ..<keep], b: b[0..., ..<keep],
+                    a: a[0..., ..<keep], convState: convState, convWeight: convW, qScale: qScale,
+                    aLog: aLog, dtBias: dtBias, state: state, normWeight: normW, eps: eps,
+                    hk: hk, hv: hv, dk: dk, dv: dv
+                ).state
+            }
+        }
+        return outProj(r.out)
     }
 
     var isRecordingSpec = false
@@ -762,13 +807,10 @@ final class Qwen4ExpGatedDeltaNet: Module {
     /// pre-verify state and slice the conv window that ends at row `keep`.
     func rollbackSpeculation(cache: ArraysCache, keep: Int, offsetBefore: Int) -> Bool {
         guard let cap = lastSpecCapture else { return false }
-        let rows = cap.q.dim(1)
         let window = convKernelSize - 1
-        guard keep >= 1, keep <= rows, cap.convInput.dim(1) == rows + window else { return false }
-        let (_, state) = gatedDeltaUpdate(
-            q: cap.q[0..., ..<keep], k: cap.k[0..., ..<keep], v: cap.v[0..., ..<keep],
-            g: cap.g[0..., ..<keep], beta: cap.beta[0..., ..<keep], state: cap.state,
-            mask: cap.mask.map { $0[0..., ..<keep] })
+        let rows = cap.convInput.dim(1) - window
+        guard keep >= 1, keep <= rows else { return false }
+        let state = cap.stateAfter(keep)
         cache[0] = contiguous(cap.convInput[0..., keep ..< (keep + window)])
         cache[1] = state
         cache.offset = offsetBefore + keep
@@ -2523,6 +2565,120 @@ extension Qwen4ExpProfiling {
     /// the largest |difference| of the mixed input and of the inject weights,
     /// how many modules were bit-equal, and whether each fused row equals the
     /// fused one-row call on that row.
+    /// Fused GDN step vs the composed path on every linear-attention layer:
+    /// a random conv/recurrent state, then `rows` rows. Returns the max abs
+    /// output / state diffs over layers, per-layer output diffs, and whether
+    /// the fused n-row call equals n chained fused 1-row calls (outputs and
+    /// final caches bit for bit).
+    public static func compareFusedGDN(_ text: Qwen4ExpTextModel, rows: Int, scale: Float = 1)
+        -> (outMax: Float, stateMax: Float, perLayer: [Float], rowExact: Bool, kernelRowExact: Bool,
+            outAbsMax: Float, rollbackExact: Bool, rollbackStateMaxVsComposed: Float, prefixExactOn: Bool, prefixExactOff: Bool)
+    {
+        let args = text.configuration
+        var kernelRowExact = true, outAbsMax: Float = 0
+        var rollbackExact = true, rollbackVsComposed: Float = 0
+        var prefixOn = true, prefixOff = true
+        let saved = Qwen4GDNStepFused.isEnabled
+        defer { Qwen4GDNStepFused.isEnabled = saved }
+        var outMax: Float = 0, stateMax: Float = 0, per: [Float] = [], rowExact = true
+        for layer in text.model.layers {
+            guard let gdn = layer.linearAttn else { continue }
+            let dtype = gdn.conv1d.weight.dtype
+            let x = (MLXRandom.normal([1, rows, args.hiddenSize]) * scale).asType(dtype)
+            let conv0 = MLXRandom.normal([1, gdn.convKernelSize - 1, gdn.convDim]).asType(dtype)
+            let st0 = MLXRandom.normal([1, gdn.numVHeads, gdn.headVDim, gdn.headKDim]) * 0.05
+            func fresh() -> ArraysCache {
+                let c = ArraysCache(size: 2)
+                c[0] = conv0
+                c[1] = st0
+                return c
+            }
+            Qwen4GDNStepFused.isEnabled = true
+            let cf = fresh()
+            let fo = gdn(x, cache: cf)
+            let cs = fresh()
+            let so = concatenated((0 ..< rows).map { gdn(x[0..., $0 ..< ($0 + 1)], cache: cs) }, axis: 1)
+            Qwen4GDNStepFused.isEnabled = false
+            let cc = fresh()
+            let co = gdn(x, cache: cc)
+            eval(fo, so, co, cf[0]!, cf[1]!, cs[0]!, cs[1]!, cc[0]!, cc[1]!)
+            let d = abs(fo.asType(.float32) - co.asType(.float32)).max().item(Float.self)
+            per.append(d)
+            outMax = max(outMax, d)
+            outAbsMax = max(outAbsMax, abs(co.asType(.float32)).max().item(Float.self))
+            // Kernel alone on the same projection rows: S-row launch vs S chained 1-row launches.
+            let qkv = gdn.inProjQKV(x), z = gdn.inProjZ(x), b = gdn.inProjB(x), a = gdn.inProjA(x)
+            let qs = Qwen4ExpConst.scalar(pow(Float(gdn.headKDim), -0.5), dtype)
+            let eps = Qwen4ExpConst.scalar(gdn.norm.eps, .float32)
+            func run(_ r: Range<Int>, _ conv: MLXArray, _ st: MLXArray) -> Qwen4GDNStepFused.Output {
+                Qwen4GDNStepFused.step(
+                    qkv: qkv[0..., r], z: z[0..., r], b: b[0..., r], a: a[0..., r], convState: conv,
+                    convWeight: gdn.conv1d.weight, qScale: qs, aLog: gdn.aLog, dtBias: gdn.dtBias,
+                    state: st, normWeight: gdn.norm.weight, eps: eps, hk: gdn.numKHeads,
+                    hv: gdn.numVHeads, dk: gdn.headKDim, dv: gdn.headVDim)
+            }
+            let whole = run(0 ..< rows, conv0, st0)
+            var conv = conv0, st = st0, outs: [MLXArray] = []
+            for t in 0 ..< rows {
+                let o = run(t ..< (t + 1), conv, st)
+                conv = o.convState
+                st = o.state
+                outs.append(o.out)
+            }
+            let chained = concatenated(outs, axis: 1)
+            // Rollback: record an S-row call, keep `keep` rows; caches must equal
+            // the 1-row chain after `keep` rows (fused) and be close to composed rollback.
+            let keep = max(1, rows / 2)
+            var rolled: [(MLXArray, MLXArray)] = []
+            for on in [true, false] {
+                Qwen4GDNStepFused.isEnabled = on
+                let c = fresh()
+                gdn.isRecordingSpec = true
+                _ = gdn(x, cache: c)
+                gdn.isRecordingSpec = false
+                _ = gdn.rollbackSpeculation(cache: c, keep: keep, offsetBefore: 0)
+                gdn.lastSpecCapture = nil
+                eval(c[0]!, c[1]!)
+                rolled.append((c[0]!, c[1]!))
+            }
+            var rc = conv0, rs = st0
+            for t in 0 ..< keep {
+                let o = run(t ..< (t + 1), rc, rs)
+                rc = o.convState
+                rs = o.state
+            }
+            if !(MLX.arrayEqual(rolled[0].0, rc).item(Bool.self) && MLX.arrayEqual(rolled[0].1, rs).item(Bool.self)
+                && MLX.arrayEqual(rolled[0].0, rolled[1].0).item(Bool.self))
+            {
+                rollbackExact = false
+            }
+            rollbackVsComposed = max(rollbackVsComposed, abs(rolled[0].1 - rolled[1].1).max().item(Float.self))
+            // Whole layer: a keep-row call vs the first keep rows of the S-row call.
+            for on in [true, false] {
+                Qwen4GDNStepFused.isEnabled = on
+                let full = gdn(x, cache: fresh())
+                let pre = gdn(x[0..., ..<keep], cache: fresh())
+                if !MLX.arrayEqual(full[0..., ..<keep], pre).item(Bool.self) {
+                    if on { prefixOn = false } else { prefixOff = false }
+                }
+            }
+            if !(MLX.arrayEqual(whole.out, chained).item(Bool.self)
+                && MLX.arrayEqual(whole.state, st).item(Bool.self)
+                && MLX.arrayEqual(whole.convState, conv).item(Bool.self))
+            {
+                kernelRowExact = false
+            }
+            stateMax = max(stateMax, abs(cf[1]! - cc[1]!).max().item(Float.self))
+            if !(MLX.arrayEqual(fo, so).item(Bool.self) && MLX.arrayEqual(cf[0]!, cs[0]!).item(Bool.self)
+                && MLX.arrayEqual(cf[1]!, cs[1]!).item(Bool.self)
+                && MLX.arrayEqual(cf[0]!, cc[0]!).item(Bool.self))
+            {
+                rowExact = false
+            }
+        }
+        return (outMax, stateMax, per, rowExact, kernelRowExact, outAbsMax, rollbackExact, rollbackVsComposed, prefixOn, prefixOff)
+    }
+
     public static func compareFusedHC(_ text: Qwen4ExpTextModel, rows: Int, scale: Float = 1)
         -> (mixedMaxDiff: Float, injectMaxDiff: Float, equalModules: Int, modules: Int, rowExact: Bool)
     {
