@@ -2545,9 +2545,24 @@ public enum Qwen4ExpProfiling {
             }
         }
         let head = time { text.dflashLmHead(mixed) }
+        // Batched: every layer's call in one graph, one sync (true GPU cost).
+        func timeAll(_ n: Int = 20, _ f: () -> [MLXArray]) -> Double {
+            for _ in 0 ..< 3 { eval(f()) }
+            let t0 = Date()
+            for _ in 0 ..< n { eval(f()) }
+            return Date().timeIntervalSince(t0) / Double(n) * 1000
+        }
+        let hcAll = timeAll {
+            text.model.layers.flatMap { l -> [MLXArray] in
+                let a = l.attnHyper(stream), m = l.mlpHyper(stream)
+                return [a.0, a.2, m.0, m.2]
+            }
+        }
+        let moeAll = timeAll { text.model.layers.map { $0.mlp(mixed) } }
         let fmt = { (x: Double) in String(format: "%.2f", x) }
+        let batched = " | batched: hc=\(fmt(hcAll))ms moe=\(fmt(moeAll))ms"
         return "rows=\(rows) hc=\(fmt(hcIn))ms moe=\(fmt(moe))ms gdn(\(nGdn))=\(fmt(gdn))ms "
-            + "attn(\(nAttn))=\(fmt(attn))ms ple=\(fmt(ple))ms lm_head=\(fmt(head))ms"
+            + "attn(\(nAttn))=\(fmt(attn))ms ple=\(fmt(ple))ms lm_head=\(fmt(head))ms" + batched
     }
 }
 
