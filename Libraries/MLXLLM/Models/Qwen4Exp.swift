@@ -1093,6 +1093,48 @@ final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
+        // One-token decode replays a traced graph (oMLX compiles its decode
+        // paths): the Swift->C per-op cost of ~2200 ops disappears, and the
+        // launch sequence is issued from C++ instead.
+        // Debug: kept for reference. Custom Metal kernels do not replay inside
+        // `compile` (a 4-row verify went 12.4 -> 19.2 ms), so only the plain
+        // one-token decode is traced, where it is a pure win (107 -> 122 tok/s).
+        if Self.compileDecode, x.ndim == 3, x.dim(1) == 1,
+           x.dtype == .bfloat16 || x.dtype == .float16,
+           let fn = compiledShortRows(rows: x.dim(1))
+        {
+            return fn([x])[0]
+        }
+        return composedCall(x)
+    }
+
+    /// `NOVAMLX_QWEN4_MOE_COMPILE=0` keeps the per-op path.
+    nonisolated(unsafe) static var compileDecode =
+        ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_MOE_COMPILE"] != "0"
+
+    private let compileLock = NSLock()
+    /// One trace per row count (`compile` re-traces on a new shape).
+    private var compiledFns: [Int: ([MLXArray]) -> [MLXArray]] = [:]
+    private var compiledWeights: [ObjectIdentifier] = []
+
+    private func compiledShortRows(rows: Int) -> (([MLXArray]) -> [MLXArray])? {
+        compileLock.lock()
+        defer { compileLock.unlock() }
+        var key = [ObjectIdentifier(gate), ObjectIdentifier(sharedExpert)]
+        if let fused = switchMLP.fusedGateUp { key.append(ObjectIdentifier(fused)) }
+        if key != compiledWeights {
+            compiledFns.removeAll()
+            compiledWeights = key
+        }
+        if let f = compiledFns[rows], key == compiledWeights { return f }
+        let fn = `compile`(inputs: []) { [unowned self] xs -> [MLXArray] in
+            [self.composedCall(xs[0])]
+        }
+        compiledFns[rows] = fn
+        return fn
+    }
+
+    func composedCall(_ x: MLXArray) -> MLXArray {
         let (inds, scores) = route(x)
         // Decode and short verify windows (≤ 16 rows): two fused launches, one-token
         // arithmetic per row, so a verified row equals that token's decode step.
@@ -2595,8 +2637,30 @@ public enum Qwen4ExpProfiling {
             }
         }
         let moeAll = timeAll { text.model.layers.map { $0.mlp(mixed) } }
+        let gdnAll = timeAll {
+            var caches: [ArraysCache] = []
+            return text.model.layers.compactMap { l -> MLXArray? in
+                guard let g = l.linearAttn else { return nil }
+                let c = ArraysCache(size: 4); caches.append(c)
+                return g(mixed, mask: nil, cache: c)
+            }
+        }
+        let attnAll = timeAll {
+            text.model.layers.compactMap { l -> MLXArray? in
+                guard let a = l.selfAttn else { return nil }
+                return a(mixed, mask: .causal, cache: nil, positionIds: nil)
+            }
+        }
+        let pleAll = timeAll {
+            text.model.layers.compactMap { l -> MLXArray? in
+                guard let p = l.ple else { return nil }
+                return p(stream, inputIds: ids, cache: nil, mask: nil)
+            }
+        }
+        let headAll = timeAll { [text.dflashLmHead(mixed)] }
         let fmt = { (x: Double) in String(format: "%.2f", x) }
-        let batched = " | batched: hc=\(fmt(hcAll))ms moe=\(fmt(moeAll))ms"
+        let batched = " | batched: hc=\(fmt(hcAll))ms moe=\(fmt(moeAll))ms gdn=\(fmt(gdnAll))ms "
+            + "attn=\(fmt(attnAll))ms ple=\(fmt(pleAll))ms head=\(fmt(headAll))ms"
         return "rows=\(rows) hc=\(fmt(hcIn))ms moe=\(fmt(moe))ms gdn(\(nGdn))=\(fmt(gdn))ms "
             + "attn(\(nAttn))=\(fmt(attn))ms ple=\(fmt(ple))ms lm_head=\(fmt(head))ms" + batched
     }
