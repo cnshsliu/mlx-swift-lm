@@ -475,7 +475,9 @@ public enum Qwen4ExpFused {
     typealias Fn = ([MLXArray]) -> [MLXArray]
 
     /// Tests flip this to compare the compiled decode path against eager ops.
-    nonisolated(unsafe) public static var isEnabled = true
+    /// `NOVAMLX_QWEN4_HC_FUSED=0` turns it off.
+    nonisolated(unsafe) public static var isEnabled =
+        ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_HC_FUSED"] != "0"
 
     /// Longest sequence that takes the compiled kernels: decode (1) and
     /// speculative verify blocks (DFlash2 / MTP, at most 8 rows). Prefill keeps
@@ -1121,7 +1123,30 @@ final class Qwen4ExpGatedResidual: Module {
         super.init()
     }
 
+    /// Weights for the fused HC kernels (oMLX `hc_fused`), rebuilt when a
+    /// projection or the norm weight is replaced; nil inner = layout unsupported.
+    private var hcKernelCache: (down: Linear, up: Linear, norm: MLXArray, w: HyperConnectionFused.Weights?)?
+
+    private func hcKernelWeights(_ dtype: DType) -> HyperConnectionFused.Weights? {
+        if let c = hcKernelCache, c.down === inputMixDown, c.up === inputMixUp, c.norm === hcNorm.weight {
+            return c.w?.normWeight.dtype == dtype ? c.w : nil
+        }
+        let lowrank = inputMixUp.weight.dim(1) * 32 / ((inputMixUp as? QuantizedLinear)?.bits ?? 32)
+        let w = HyperConnectionFused.Weights(
+            normWeight: hcNorm.weight, eps: hcNorm.eps, down: inputMixDown, up: inputMixUp,
+            hc: hcCount, hidden: hiddenSize, lowrank: lowrank, injectFused: isInjectFused)
+        hcKernelCache = (inputMixDown, inputMixUp, hcNorm.weight, w)
+        return w?.normWeight.dtype == dtype ? w : nil
+    }
+
     func mixOnly(_ hyperInput: MLXArray) -> MLXArray {
+        if !isInjectFused, blockInject == nil, HyperConnectionFused.isEnabled,
+           hyperInput.ndim == 3, hyperInput.dim(0) * hyperInput.dim(1) <= HyperConnectionFused.maxRows,
+           let w = hcKernelWeights(hyperInput.dtype),
+           let (mixed, _) = HyperConnectionFused.forward(w, hyperInput)
+        {
+            return mixed
+        }
         let normed = hcNorm(hyperInput)
         let down = inputMixDown(normed)
         var mix = silu(down * Qwen4ExpConst.scalar(1 / Float(hcCount), down.dtype))
@@ -1145,6 +1170,13 @@ final class Qwen4ExpGatedResidual: Module {
     }
 
     func callAsFunction(_ hyperInput: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
+        if isInjectFused, HyperConnectionFused.isEnabled, hyperInput.ndim == 3,
+           hyperInput.dim(0) * hyperInput.dim(1) <= HyperConnectionFused.maxRows,
+           let w = hcKernelWeights(hyperInput.dtype),
+           let (mixed, inject) = HyperConnectionFused.forward(w, hyperInput), let inject
+        {
+            return (mixed, hyperInput, inject)
+        }
         let normed = hcNorm(hyperInput)
         if isInjectFused, Qwen4ExpFused.isEnabled, hyperInput.ndim == 3, hyperInput.dim(1) <= Qwen4ExpFused.maxRows {
             // Decode: one compiled kernel for the gates and one for the mix.
@@ -2482,5 +2514,43 @@ extension Qwen4ExpProfiling {
         let single = concatenated((0 ..< rows).map { moe(x[0..., $0 ..< ($0 + 1), 0...]) }, axis: 1)
         eval(block, single)
         return MLX.arrayEqual(block, single).item(Bool.self)
+    }
+}
+
+extension Qwen4ExpProfiling {
+    /// Fused HC kernels (HyperConnectionFused) vs the composed path on every
+    /// attn/mlp hyper connection, for `rows` random rows (std `scale`). Returns
+    /// the largest |difference| of the mixed input and of the inject weights,
+    /// how many modules were bit-equal, and whether each fused row equals the
+    /// fused one-row call on that row.
+    public static func compareFusedHC(_ text: Qwen4ExpTextModel, rows: Int, scale: Float = 1)
+        -> (mixedMaxDiff: Float, injectMaxDiff: Float, equalModules: Int, modules: Int, rowExact: Bool)
+    {
+        let args = text.configuration
+        let dtype = text.model.layers[0].attnHyper.hcNorm.weight.dtype
+        let x = (MLXRandom.normal([1, rows, args.hcCount * args.hiddenSize]) * scale).asType(dtype)
+        var dm: Float = 0, di: Float = 0, equal = 0, n = 0, rowExact = true
+        let saved = HyperConnectionFused.isEnabled
+        defer { HyperConnectionFused.isEnabled = saved }
+        for layer in text.model.layers {
+            for m in [layer.attnHyper, layer.mlpHyper] {
+                HyperConnectionFused.isEnabled = true
+                let (fm, _, fi) = m(x)
+                let single = (0 ..< rows).map { m(x[0..., $0 ..< ($0 + 1), 0...]) }
+                HyperConnectionFused.isEnabled = false
+                let (cm, _, ci) = m(x)
+                let sm = concatenated(single.map { $0.0 }, axis: 1)
+                let si = concatenated(single.map { $0.2 }, axis: 1)
+                eval(fm, fi, cm, ci, sm, si)
+                dm = max(dm, abs(fm.asType(.float32) - cm.asType(.float32)).max().item(Float.self))
+                di = max(di, abs(fi.asType(.float32) - ci.asType(.float32)).max().item(Float.self))
+                if MLX.arrayEqual(fm, cm).item(Bool.self) && MLX.arrayEqual(fi, ci).item(Bool.self) { equal += 1 }
+                if !(MLX.arrayEqual(fm, sm).item(Bool.self) && MLX.arrayEqual(fi, si).item(Bool.self)) {
+                    rowExact = false
+                }
+                n += 1
+            }
+        }
+        return (dm, di, equal, n, rowExact)
     }
 }
