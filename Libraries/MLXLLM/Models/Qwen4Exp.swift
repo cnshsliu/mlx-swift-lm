@@ -1233,6 +1233,42 @@ final class Qwen4ExpGatedResidual: Module {
     }
 
     func callAsFunction(_ hyperInput: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
+        if Self.compiledDecode, hyperInput.ndim == 3, hyperInput.dim(0) * hyperInput.dim(1) == 1,
+           hyperInput.dtype == hcNorm.weight.dtype, let fn = compiledSingleRow()
+        {
+            let out = fn([hyperInput])
+            return (out[0], hyperInput, out[1])
+        }
+        return composedCall(hyperInput)
+    }
+
+    /// `NOVAMLX_QWEN4_HC_COMPILE=0` keeps the per-op path.
+    nonisolated(unsafe) static var compiledDecode =
+        ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_HC_COMPILE"] != "0"
+
+    private let compileLock = NSLock()
+    private var compiledFn: (([MLXArray]) -> [MLXArray])?
+    private var compiledKey: [ObjectIdentifier] = []
+
+    /// One-token decode traced once (oMLX `compile_hyper_connections`): the
+    /// elementwise epilogues stop costing a dispatch each. The trace bakes the
+    /// projections' parameters, so a swapped weight retraces.
+    private func compiledSingleRow() -> (([MLXArray]) -> [MLXArray])? {
+        compileLock.lock()
+        defer { compileLock.unlock() }
+        let key = [ObjectIdentifier(inputMixDown), ObjectIdentifier(inputMixUp), ObjectIdentifier(hcNorm)]
+        if let f = compiledFn, key == compiledKey { return f }
+        let fn = `compile`(inputs: []) { [unowned self] xs -> [MLXArray] in
+            let (mixed, _, inject) = self.composedCall(xs[0])
+            return [mixed, inject]
+        }
+        compiledFn = fn
+        compiledKey = key
+        return fn
+    }
+
+    /// The elementwise body both paths run.
+    private func composedCall(_ hyperInput: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
         if isInjectFused, HyperConnectionFused.isEnabled, hyperInput.ndim == 3,
            hyperInput.dim(0) * hyperInput.dim(1) <= HyperConnectionFused.maxRows,
            let w = hcKernelWeights(hyperInput.dtype),
