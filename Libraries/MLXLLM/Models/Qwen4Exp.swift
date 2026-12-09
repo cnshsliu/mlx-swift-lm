@@ -648,6 +648,45 @@ final class Qwen4ExpGatedDeltaNet: Module {
     @ModuleInfo(key: "norm") var norm: Qwen4ExpRMSNormGated
     @ModuleInfo(key: "out_proj") var outProj: Linear
 
+    /// qkv/z/b/a stacked into one quantized projection (not a registered child:
+    /// the checkpoint layout and quantization stay as loaded).
+    private(set) var inProjStacked: QuantizedLinear?
+
+    nonisolated(unsafe) static var stackInProjections =
+        ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_GDN_STACK"] != "0"
+
+    /// Decode only (single row): `NOVAMLX_QWEN4_GDN_STACK=0` keeps the four
+    /// separate projections. Verify 1 row 8.89 -> 8.40 ms.
+    ///
+    /// One launch for qkv/z/b/a instead of four. All four must be affine
+    /// quantized with the same bits and group size; the rows of an affine
+    /// quantized weight are independent, so stacking along the output axis is
+    /// exact.
+    @discardableResult
+    /// Tests: drop the stacked projection so the next call runs the four.
+    func dropStackedInProjections() { inProjStacked = nil }
+
+    @discardableResult
+    func fuseInProjections() -> Bool {
+        guard inProjStacked == nil, Self.stackInProjections,
+              let q = inProjQKV as? QuantizedLinear, let z = inProjZ as? QuantizedLinear,
+              let b = inProjB as? QuantizedLinear, let a = inProjA as? QuantizedLinear,
+              q.bias == nil, z.bias == nil, b.bias == nil, a.bias == nil,
+              [q, z, b, a].allSatisfy({
+                  $0.bits == q.bits && $0.groupSize == q.groupSize && $0.mode == q.mode
+                      && ($0.biases == nil) == (q.biases == nil)
+              })
+        else { return false }
+        let weight = concatenated([q.weight, z.weight, b.weight, a.weight], axis: 0)
+        let scales = concatenated([q.scales, z.scales, b.scales, a.scales], axis: 0)
+        let biases = q.biases.map { concatenated([$0, z.biases!, b.biases!, a.biases!], axis: 0) }
+        eval(weight, scales, biases ?? scales)
+        inProjStacked = QuantizedLinear(
+            weight: weight, scales: scales, biases: biases,
+            groupSize: q.groupSize, bits: q.bits, mode: q.mode)
+        return true
+    }
+
     init(_ args: Qwen4ExpTextConfiguration) {
         self.hiddenSize = args.hiddenSize
         self.numVHeads = args.linearNumValueHeads
@@ -687,10 +726,29 @@ final class Qwen4ExpGatedDeltaNet: Module {
         let B = inputs.dim(0)
         let S = inputs.dim(1)
 
-        var qkv = inProjQKV(inputs)
-        let z = inProjZ(inputs).reshaped(B, S, numVHeads, headVDim)
-        let b = inProjB(inputs)
-        let a = inProjA(inputs)
+        var qkv: MLXArray
+        var z: MLXArray
+        var b: MLXArray
+        var a: MLXArray
+        if let stacked = inProjStacked, S == 1 {
+            // One projection for qkv/z/b/a (oMLX's stacked `[qkv|z|b|a]` bank):
+            // four quantized matmuls become one launch per layer. Decode only:
+            // for several rows MLX picks a different matmul kernel per shape,
+            // and the stacked bank measured slower at 8 rows (17.4 -> 18.3 ms).
+            let proj = stacked(inputs)
+            let parts = MLX.split(
+                proj, indices: [convDim, convDim + valueDim, convDim + valueDim + numVHeads],
+                axis: -1)
+            qkv = parts[0]
+            z = parts[1].reshaped(B, S, numVHeads, headVDim)
+            b = parts[2]
+            a = parts[3]
+        } else {
+            qkv = inProjQKV(inputs)
+            z = inProjZ(inputs).reshaped(B, S, numVHeads, headVDim)
+            b = inProjB(inputs)
+            a = inProjA(inputs)
+        }
 
         if mask == nil,
            Qwen4GDNStepFused.supports(
@@ -2037,6 +2095,7 @@ public class Qwen4ExpTextModel: Module, LLMModel, KVCacheDimensionProvider {
         for layer in model.layers {
             layer.mlp.switchMLP.fuseGateUp()
             layer.mlp.prepareFusedRouting()
+            layer.linearAttn?.fuseInProjections()
         }
     }
 
@@ -2879,6 +2938,35 @@ extension Qwen4ExpProfiling {
 }
 
 extension Qwen4ExpProfiling {
+    /// Stacked qkv/z/b/a projection vs the four separate ones, on every GDN layer:
+    /// max |difference| of the output and of the recurrent state.
+    public static func compareStackedGDN(_ text: Qwen4ExpTextModel, rows: Int = 4) -> String {
+        let gdn = text.model.layers.compactMap(\.linearAttn)
+        guard !gdn.isEmpty else { return "no gdn" }
+        let x = (MLXRandom.normal([1, rows, text.configuration.hiddenSize]) * 0.5)
+            .asType(text.model.embedTokens.weight.dtype)
+        func run(_ g: Qwen4ExpGatedDeltaNet) -> (MLXArray, MLXArray) {
+            let c = ArraysCache(size: 4)
+            let y = g(x, mask: nil, cache: c)
+            eval(y)
+            return (y, c[1] ?? y)
+        }
+        Qwen4ExpGatedDeltaNet.stackInProjections = true
+        for g in gdn { g.fuseInProjections() }
+        let fused = gdn.map { run($0) }
+        var maxOut: Float = 0, maxState: Float = 0
+        for (i, g) in gdn.enumerated() {
+            g.dropStackedInProjections()
+            let (y, s) = run(g)
+            maxOut = max(maxOut, abs(fused[i].0.asType(.float32) - y.asType(.float32)).max().item(Float.self))
+            maxState = max(maxState, abs(fused[i].1.asType(.float32) - s.asType(.float32)).max().item(Float.self))
+            g.fuseInProjections()
+        }
+        Qwen4ExpGatedDeltaNet.stackInProjections = true
+        return String(format: "layers=%d rows=%d maxOutDiff=%.6g maxStateDiff=%.6g",
+                      gdn.count, rows, maxOut, maxState)
+    }
+
     /// Host time to build (not evaluate) each part of one decoder pass at `rows` rows.
     public static func buildCost(_ text: Qwen4ExpTextModel, rows: Int, iterations: Int = 50) -> String {
         let args = text.configuration
