@@ -1093,13 +1093,7 @@ final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let gates = softmax(gate(x), axis: -1, precise: true)
-        let kth = gates.dim(-1) - topK
-        let inds = MLX.argPartition(gates, kth: kth, axis: -1)[.ellipsis, kth...]
-        var scores = takeAlong(gates, inds, axis: -1)
-        if normTopkProb {
-            scores = scores / scores.sum(axis: -1, keepDims: true)
-        }
+        let (inds, scores) = route(x)
         // Decode and short verify windows (≤ 16 rows): two fused launches, one-token
         // arithmetic per row, so a verified row equals that token's decode step.
         if let fused = fusedWeights, x.size / x.dim(-1) <= MoERoutedDecode.maxRows,
@@ -1114,6 +1108,33 @@ final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
         var sharedY = sharedExpert(x)
         sharedY = sigmoid(sharedExpertGate(x)) * sharedY
         return combined + sharedY
+    }
+
+    /// Expert indices and top-k scores. Short bf16/fp16 rows with a plain
+    /// bias-free gate take the fused router (MoERouterFused, oMLX
+    /// qwen35_moe_router): same selected set, scores within a reduction-order ulp.
+    func route(_ x: MLXArray) -> (MLXArray, MLXArray) {
+        if normTopkProb, MoERouterFused.isEnabled, type(of: gate) == Linear.self, gate.bias == nil,
+           x.size / x.dim(-1) <= MoERouterFused.maxRows,
+           let r = MoERouterFused.route(
+               x: x.reshaped(-1, x.dim(-1)), weight: gate.weight, topK: topK)
+        {
+            var lead = Array(x.shape.dropLast())
+            lead.append(topK)
+            return (r.inds.reshaped(lead), r.scores.reshaped(lead))
+        }
+        return composedRoute(x)
+    }
+
+    func composedRoute(_ x: MLXArray) -> (MLXArray, MLXArray) {
+        let gates = softmax(gate(x), axis: -1, precise: true)
+        let kth = gates.dim(-1) - topK
+        let inds = MLX.argPartition(gates, kth: kth, axis: -1)[.ellipsis, kth...]
+        var scores = takeAlong(gates, inds, axis: -1)
+        if normTopkProb {
+            scores = scores / scores.sum(axis: -1, keepDims: true)
+        }
+        return (inds, scores)
     }
 
     /// Set by ``prepareFusedRouting()`` once gate/up are fused and every weight
@@ -2548,6 +2569,32 @@ extension Qwen4ExpProfiling {
 
     /// Row-exactness: each row of a fused `rows`-row call equals a fused one-row
     /// call on that row (what decode computes for the token).
+    /// Fused router vs composed routing on `rows` random rows of `layer`:
+    /// whether the selected sets match (sorted per row), the max |score diff|,
+    /// and whether the fused gemv logits equal the composed gate linear.
+    public static func compareFusedRouter(_ text: Qwen4ExpTextModel, layer: Int, rows: Int, scale: Float = 0.3)
+        -> (setsEqual: Bool, maxScoreDiff: Float, logitsEqual: Bool, engaged: Bool)
+    {
+        let moe = text.model.layers[layer].mlp
+        let x = (MLXRandom.normal([rows, text.configuration.hiddenSize]) * scale).asType(moe.gate.weight.dtype)
+        guard let f = MoERouterFused.route(x: x, weight: moe.gate.weight, topK: moe.topK) else {
+            return (false, .infinity, false, false)
+        }
+        let (ci, cs) = moe.composedRoute(x)
+        let logits = MoERouterFused.gemv(x: x, weight: moe.gate.weight)
+        let ref = moe.gate(x)
+        let setsEqual = MLX.arrayEqual(sorted(f.inds.asType(.int32), axis: -1), sorted(ci.asType(.int32), axis: -1))
+        // Scores compared per expert: align composed scores to the fused order.
+        let order = argSort(f.inds.asType(.int32), axis: -1)
+        let corder = argSort(ci.asType(.int32), axis: -1)
+        let fs = takeAlong(f.scores, order, axis: -1).asType(.float32)
+        let cs2 = takeAlong(cs, corder, axis: -1).asType(.float32)
+        let diff = abs(fs - cs2).max()
+        let le = MLX.arrayEqual(logits, ref)
+        eval(setsEqual, diff, le)
+        return (setsEqual.item(Bool.self), diff.item(Float.self), le.item(Bool.self), true)
+    }
+
     public static func fusedMoERowExact(_ text: Qwen4ExpTextModel, layer: Int, rows: Int) -> Bool {
         let moe = text.model.layers[layer].mlp
         let x = (MLXRandom.normal([1, rows, text.configuration.hiddenSize]) * 0.3)
