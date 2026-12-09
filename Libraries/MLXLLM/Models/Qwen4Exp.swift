@@ -2072,6 +2072,11 @@ extension Qwen4ExpTextModel {
         let ids = tokens.ndim == 1 ? tokens.reshaped(1, -1) : tokens
         let typed: [KVCache?]? = cache.map { $0.map { Optional($0) } }
         let (mixed, fused) = model.dflashForward(ids, cache: typed, tapLayerIds: tapLayerIds)
+        // Prefill chunks (more rows than a verify block) only need the last
+        // row's logits; a [rows, 248k] head over the prompt is wasted work.
+        if mixed.dim(1) > Qwen4ExpFused.maxRows {
+            return (dflashLmHead(mixed[0..., (-1)..., 0...]), fused)
+        }
         return (dflashLmHead(mixed), fused)
     }
 
