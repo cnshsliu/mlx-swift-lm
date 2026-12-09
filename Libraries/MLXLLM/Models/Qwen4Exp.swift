@@ -2762,3 +2762,39 @@ extension Qwen4ExpProfiling {
         return (dm, di, equal, n, rowExact)
     }
 }
+
+extension Qwen4ExpProfiling {
+    /// Host time to build (not evaluate) each part of one decoder pass at `rows` rows.
+    public static func buildCost(_ text: Qwen4ExpTextModel, rows: Int, iterations: Int = 50) -> String {
+        let args = text.configuration
+        let d = args.hiddenSize
+        let dtype = (text.model.embedTokens as? QuantizedEmbedding)?.scales.dtype ?? .bfloat16
+        let stream = MLXRandom.normal([1, rows, args.hcCount * d]).asType(dtype)
+        let mixed = MLXRandom.normal([1, rows, d]).asType(dtype)
+        eval(stream, mixed)
+        func build(_ f: () -> [MLXArray]) -> Double {
+            var total = 0.0
+            for _ in 0 ..< iterations {
+                let t0 = Date()
+                let outs = f()
+                total += Date().timeIntervalSince(t0)
+                eval(outs)
+            }
+            return total / Double(iterations) * 1000
+        }
+        var hc = 0.0, moe = 0.0, gdn = 0.0, attn = 0.0, inj = 0.0
+        for layer in text.model.layers {
+            hc += build { let r = layer.attnHyper(stream); return [r.0, r.2] }
+            moe += build { [layer.mlp(mixed)] }
+            if let g = layer.linearAttn {
+                let c = ArraysCache(size: 4)
+                gdn += build { [g(mixed, mask: nil, cache: c)] }
+            } else if let a = layer.selfAttn {
+                attn += build { [a(mixed, mask: .causal, cache: nil, positionIds: nil)] }
+            }
+        }
+        _ = inj
+        let f = { (x: Double) in String(format: "%.2f", x) }
+        return "rows=\(rows) build ms: hc(40)=\(f(hc)) moe(40)=\(f(moe)) gdn(30)=\(f(gdn)) attn(10)=\(f(attn))"
+    }
+}
