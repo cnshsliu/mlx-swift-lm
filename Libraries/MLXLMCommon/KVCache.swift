@@ -463,6 +463,43 @@ open class KVCacheSimple: BaseKVCache, CustomDebugStringConvertible {
         return (returnedKeys, returnedValues)
     }
 
+    /// Full key storage, including positions at and past `offset`.
+    public var reservedKeys: MLXArray? { keys }
+    /// Full value storage, including positions at and past `offset`.
+    public var reservedValues: MLXArray? { values }
+
+    /// Replace the preallocated buffers. Does not move `offset`.
+    public func adoptReservedStorage(keys: MLXArray, values: MLXArray) {
+        self.keys = keys
+        self.values = values
+    }
+
+    /// Grow the zero-padded buffer so `offset + sequenceLength` fits.
+    /// Empty caches return false; the caller uses the ordinary update path.
+    public func reserve(sequenceLength: Int) -> Bool {
+        guard sequenceLength > 0, var currentKeys = keys, var currentValues = values else {
+            return false
+        }
+        let previous = offset
+        if previous + sequenceLength <= currentKeys.dim(2) {
+            return true
+        }
+        let nSteps = (step + sequenceLength - 1) / step
+        let newK = MLXArray.zeros(
+            [currentKeys.dim(0), currentKeys.dim(1), nSteps * step, currentKeys.dim(3)],
+            dtype: currentKeys.dtype)
+        let newV = MLXArray.zeros(
+            [currentValues.dim(0), currentValues.dim(1), nSteps * step, currentValues.dim(3)],
+            dtype: currentValues.dtype)
+        if previous % step != 0 {
+            currentKeys = currentKeys[.ellipsis, ..<previous, 0...]
+            currentValues = currentValues[.ellipsis, ..<previous, 0...]
+        }
+        keys = concatenated([currentKeys, newK], axis: 2)
+        values = concatenated([currentValues, newV], axis: 2)
+        return true
+    }
+
     public override var state: [MLXArray] {
         get {
             guard let keys = self.keys, let values = self.values else { return [] }

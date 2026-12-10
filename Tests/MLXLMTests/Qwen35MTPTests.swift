@@ -71,6 +71,24 @@ func testQwen35StandaloneMTPDoesNotDoubleShiftConvertedNorms() throws {
 }
 
 @Test
+func testQwen35StandaloneCheckpointKeysArePrefixedMtp() throws {
+    let cfg = try JSONDecoder().decode(
+        MLXLLM.Qwen35TextConfiguration.self,
+        from: Data(qwen35TextConfigJSON(mtpLayers: 1).utf8))
+    let drafter = MLXLLM.Qwen35MTPDraftModel(cfg, preconvertedNorms: true)
+    let sanitized = drafter.sanitize(weights: [
+        "norm.weight": MLXArray.zeros([16]),
+        "fc.weight": MLXArray.zeros([16, 32]),
+        "layers.0.self_attn.q_proj.weight": MLXArray.zeros([32, 16]),
+        "pre_fc_norm_embedding.weight": MLXArray.zeros([16]),
+    ])
+    #expect(sanitized["mtp.norm.weight"] != nil)
+    #expect(sanitized["mtp.fc.weight"] != nil)
+    #expect(sanitized["mtp.layers.0.self_attn.q_proj.weight"] != nil)
+    #expect(sanitized["norm.weight"] == nil)
+}
+
+@Test
 func testQwen35MTPDraftSanitizeStacksPerExpertMoEWeights() throws {
     let cfg = try JSONDecoder().decode(
         MLXLLM.Qwen35TextConfiguration.self,

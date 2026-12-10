@@ -167,6 +167,107 @@ public class ChatSessionTests: XCTestCase {
         }
     }
 
+    /// Attention cache that refuses rewind, standing in for GDN / Mamba.
+    private final class UntrimmableKVCacheSimple: KVCacheSimple {
+        override var isTrimmable: Bool { false }
+    }
+
+    /// Gemma test weights with an untrimmable cache layout.
+    private final class UntrimmableCacheModel: Module, LanguageModel {
+        @ModuleInfo var inner: Gemma3TextModel
+
+        init(_ inner: Gemma3TextModel) {
+            self.inner = inner
+            super.init()
+        }
+
+        func prepare(
+            _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+        ) throws -> PrepareResult {
+            try inner.prepare(input, cache: cache, state: state, prefill: prefill)
+        }
+
+        func callAsFunction(
+            _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?
+        ) -> LMOutput {
+            inner(input, cache: cache, state: state)
+        }
+
+        func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+            try inner.newCache(parameters: parameters).map { _ in UntrimmableKVCacheSimple() }
+        }
+    }
+
+    /// ChatML tokenizer that can optionally wrap closed assistant turns the way
+    /// Qwen3.5/3.8 `last_query_index` + `<think>` rewrites history.
+    private struct DivergentChatMLTokenizer: Tokenizer {
+        let renderedLengthContinuation: AsyncStream<Int>.Continuation
+        var rewriteClosedAssistant = false
+        let imStart = 10
+        let imEnd = 11
+
+        var bosToken: String? = nil
+        var eosToken: String? { "<|im_end|>" }
+        var unknownToken: String? = nil
+        var eosTokenId: Int? { imEnd }
+        var unknownTokenId: Int? { 102 }
+
+        func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+            text.unicodeScalars.map { Int($0.value) % 80 + 20 }
+        }
+
+        func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
+            String(
+                String.UnicodeScalarView(
+                    tokenIds.compactMap { UnicodeScalar(0xE000 + $0) }))
+        }
+
+        func convertTokenToId(_ token: String) -> Int? {
+            switch token {
+            case "<|im_start|>": return imStart
+            case "<|im_end|>": return imEnd
+            default: return nil
+            }
+        }
+
+        func convertIdToToken(_ id: Int) -> String? {
+            switch id {
+            case imStart: return "<|im_start|>"
+            case imEnd: return "<|im_end|>"
+            default: return UnicodeScalar(0xE000 + id).map(String.init)
+            }
+        }
+
+        func applyChatTemplate(
+            messages: [[String: any Sendable]],
+            tools: [[String: any Sendable]]?,
+            additionalContext: [String: any Sendable]?
+        ) throws -> [Int] {
+            let addGenerationPrompt =
+                (additionalContext?["add_generation_prompt"] as? Bool) ?? true
+            var tokens: [Int] = []
+            for (index, message) in messages.enumerated() {
+                let role = message["role"] as? String ?? ""
+                let content = message["content"] as? String ?? ""
+                tokens.append(imStart)
+                tokens.append(contentsOf: encode(text: role + "\n", addSpecialTokens: false))
+                if rewriteClosedAssistant, role == "assistant", index + 1 < messages.count {
+                    tokens.append(contentsOf: encode(text: "<think>\nWRAP\n</think>\n\n", addSpecialTokens: false))
+                }
+                tokens.append(contentsOf: encode(text: content, addSpecialTokens: false))
+                tokens.append(imEnd)
+                tokens.append(contentsOf: encode(text: "\n", addSpecialTokens: false))
+            }
+            if addGenerationPrompt {
+                tokens.append(imStart)
+                tokens.append(contentsOf: encode(text: "assistant\n", addSpecialTokens: false))
+                tokens.append(contentsOf: encode(text: "<think>\n\n</think>\n\n", addSpecialTokens: false))
+            }
+            renderedLengthContinuation.yield(tokens.count)
+            return tokens
+        }
+    }
+
     private struct EmptyChatTemplateTokenizer: Tokenizer {
         var bosToken: String? = nil
         var eosToken: String? = nil
@@ -638,6 +739,83 @@ public class ChatSessionTests: XCTestCase {
         XCTAssertEqual(
             info.promptTokenCount,
             fullSecondPromptLength - firstPromptLength - 3)
+    }
+
+    func testUntrimmableCachePrefillsTemplateDeltaInsteadOfRebuild() async throws {
+        let (renderedLengths, continuation) = AsyncStream<Int>.makeStream()
+        var lengthIterator = renderedLengths.makeAsyncIterator()
+        let tokenizer = DivergentChatMLTokenizer(renderedLengthContinuation: continuation)
+        let processor = TestInputProcessor(
+            tokenizer: tokenizer,
+            configuration: ModelConfiguration(id: "test"),
+            messageGenerator: DefaultMessageGenerator())
+        var context = model(processor: processor)
+        guard let inner = context.model as? Gemma3TextModel else {
+            XCTFail("expected Gemma3TextModel")
+            return
+        }
+        context.model = UntrimmableCacheModel(inner)
+        let session = ChatSession(
+            context,
+            generateParameters: GenerateParameters(maxTokens: 3),
+            additionalContext: ["enable_thinking": false])
+
+        _ = try await session.respond(to: "first")
+        _ = await lengthIterator.next()
+
+        var completionInfo: GenerateCompletionInfo?
+        for try await item in session.streamDetails(to: "second") {
+            if let info = item.info {
+                completionInfo = info
+            }
+        }
+        let info = try XCTUnwrap(completionInfo)
+        let secondRenderedLengthValue = await lengthIterator.next()
+        let secondRenderedLength = try XCTUnwrap(secondRenderedLengthValue)
+        // Closed-history prefix prepare also yields a length; drain it.
+        // The continuation path must not prefill the full second render.
+        XCTAssertLessThan(info.promptTokenCount, secondRenderedLength)
+        XCTAssertGreaterThan(info.cachedPromptTokenCount, 0)
+        XCTAssertEqual(info.cachedPromptTokenCount + info.promptTokenCount, info.totalPromptTokenCount)
+    }
+
+    func testUntrimmableCacheUsesChatMLContinuationWhenHistoryRenderDiverges() async throws {
+        let (renderedLengths, continuation) = AsyncStream<Int>.makeStream()
+        var lengthIterator = renderedLengths.makeAsyncIterator()
+        let tokenizer = DivergentChatMLTokenizer(
+            renderedLengthContinuation: continuation,
+            rewriteClosedAssistant: true)
+        let processor = TestInputProcessor(
+            tokenizer: tokenizer,
+            configuration: ModelConfiguration(id: "test"),
+            messageGenerator: DefaultMessageGenerator())
+        var context = model(processor: processor)
+        guard let inner = context.model as? Gemma3TextModel else {
+            XCTFail("expected Gemma3TextModel")
+            return
+        }
+        context.model = UntrimmableCacheModel(inner)
+        let session = ChatSession(
+            context,
+            generateParameters: GenerateParameters(maxTokens: 3),
+            additionalContext: ["enable_thinking": false])
+
+        _ = try await session.respond(to: "first")
+        _ = await lengthIterator.next()
+
+        var completionInfo: GenerateCompletionInfo?
+        for try await item in session.streamDetails(to: "second") {
+            if let info = item.info {
+                completionInfo = info
+            }
+        }
+        let info = try XCTUnwrap(completionInfo)
+        let secondRenderedLengthValue = await lengthIterator.next()
+        let secondRenderedLength = try XCTUnwrap(secondRenderedLengthValue)
+        XCTAssertLessThan(info.promptTokenCount, secondRenderedLength)
+        XCTAssertGreaterThan(info.cachedPromptTokenCount, 0)
+        // ChatML continuation is a short splice, not the full transcript.
+        XCTAssertLessThan(info.promptTokenCount, 40)
     }
 
     func testCompletionInfoAttributesReusedCachePrefix() async throws {

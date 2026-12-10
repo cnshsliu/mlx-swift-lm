@@ -428,6 +428,34 @@ enum Qwen35Language {
 
             return oProj(output * sigmoid(gate))
         }
+
+        /// Projections up to (not including) M-RoPE. The position offset moves
+        /// every token, so rope stays outside the compiled segment.
+        func projectPreRope(_ x: MLXArray) -> (MLXArray, MLXArray, MLXArray, MLXArray) {
+            let B = x.dim(0)
+            let L = x.dim(1)
+
+            let qProjOutput = qProj(x)
+            let qSplit = qProjOutput.reshaped(B, L, numAttentionHeads, -1).split(parts: 2, axis: -1)
+            var queries = qSplit[0]
+            let gate = qSplit[1].reshaped(B, L, -1)
+
+            var keys = kProj(x)
+            var values = vProj(x)
+
+            queries = qNorm(queries).transposed(0, 2, 1, 3)
+            keys = kNorm(keys.reshaped(B, L, numKeyValueHeads, -1)).transposed(0, 2, 1, 3)
+            values = values.reshaped(B, L, numKeyValueHeads, -1).transposed(0, 2, 1, 3)
+            return (queries, gate, keys, values)
+        }
+
+        func mergeHeadsAndProject(attention: MLXArray, gate: MLXArray) -> MLXArray {
+            let merged =
+                attention
+                .transposed(0, 2, 1, 3)
+                .reshaped(attention.dim(0), attention.dim(2), -1)
+            return oProj(merged * sigmoid(gate))
+        }
     }
 
     final class MLP: Module, UnaryLayer {
@@ -702,6 +730,97 @@ enum Qwen35Language {
             let gated = norm(out, gate: z)
             return outProj(gated.reshaped(B, S, -1))
         }
+
+        /// Zero conv/recurrent state for the traced decode path.
+        func zeroStates(batch: Int, dtype: DType) -> (conv: MLXArray, rec: MLXArray) {
+            (
+                MLXArray.zeros([batch, convKernelSize - 1, convDim], dtype: dtype),
+                MLXArray.zeros([batch, numVHeads, headVDim, headKDim], dtype: .float32)
+            )
+        }
+
+        /// GDN body with state passed in and out so a compiled decode segment
+        /// can trace it. Cache writes stay with the caller.
+        func forward(
+            _ x: MLXArray,
+            convState: MLXArray,
+            recState: MLXArray?,
+            mask: MLXArray?
+        ) -> (output: MLXArray, convState: MLXArray, recurrentState: MLXArray) {
+            let B = x.dim(0)
+            let S = x.dim(1)
+
+            var (qkv, z, b, a) = projectInputs(x, batch: B, sequence: S)
+            if let mask {
+                qkv = MLX.where(mask[.ellipsis, .newAxis], qkv, 0)
+            }
+
+            let fusedDecode =
+                S == 1 && mask == nil && (qkv.dtype == .float16 || qkv.dtype == .bfloat16)
+            let (convPre, newConvState) =
+                fusedDecode
+                ? decodeConv(convState: convState, qkv: qkv)
+                : generalConv(convState: convState, qkv: qkv)
+            let convOut = silu(convPre)
+
+            let convSplit = MLX.split(convOut, indices: [keyDim, 2 * keyDim], axis: -1)
+            let q = convSplit[0].reshaped(B, S, numKHeads, headKDim)
+            let k = convSplit[1].reshaped(B, S, numKHeads, headKDim)
+            let v = convSplit[2].reshaped(B, S, numVHeads, headVDim)
+
+            let dtype = q.dtype
+            let invScale = pow(Float(headKDim), -0.5)
+            let qNormed =
+                MLXArray(pow(invScale, 2)).asType(dtype)
+                * MLXFast.rmsNorm(q, weight: MLXArray.mlxNone, eps: 1e-6)
+            let kNormed =
+                MLXArray(invScale).asType(dtype)
+                * MLXFast.rmsNorm(k, weight: MLXArray.mlxNone, eps: 1e-6)
+
+            let (out, newRecState) = gatedDeltaUpdate(
+                q: qNormed,
+                k: kNormed,
+                v: v,
+                a: a,
+                b: b,
+                aLog: aLog,
+                dtBias: dtBias,
+                state: recState,
+                mask: mask)
+            let gated = norm(out, gate: z)
+            return (outProj(gated.reshaped(B, S, -1)), newConvState, newRecState)
+        }
+
+        /// S == 1 depthwise conv as elementwise multiply-adds, so `compile`
+        /// folds it into the surrounding segment. Matches the text model's
+        /// `decodeConv`: f32 accumulation, one final round.
+        func decodeConv(
+            convState: MLXArray, qkv: MLXArray
+        ) -> (conv: MLXArray, state: MLXArray) {
+            var acc =
+                convState[0..., 0, 0...].asType(.float32)
+                * conv1d.weight[0..., 0, 0].asType(.float32)
+            for tap in 1 ..< convKernelSize {
+                let row =
+                    tap < convKernelSize - 1
+                    ? convState[0..., tap, 0...] : qkv[0..., 0, 0...]
+                acc = acc + row.asType(.float32) * conv1d.weight[0..., tap, 0].asType(.float32)
+            }
+            return (
+                acc.asType(qkv.dtype).reshaped(convState.dim(0), 1, convDim),
+                concatenated([convState[0..., 1..., 0...], qkv], axis: 1)
+            )
+        }
+
+        func generalConv(
+            convState: MLXArray, qkv: MLXArray
+        ) -> (conv: MLXArray, state: MLXArray) {
+            let convInput = concatenated([convState, qkv], axis: 1)
+            return (
+                conv1d(convInput),
+                contiguous(convInput[0..., (-(convKernelSize - 1))..., 0...])
+            )
+        }
     }
 
     final class SparseMoeBlock: Module, UnaryLayer {
@@ -813,6 +932,46 @@ enum Qwen35Language {
             let h = x + r
             return h + (mlp as! UnaryLayer)(postAttentionLayerNorm(h))
         }
+
+        func linearLayerBody(x: MLXArray, convState: MLXArray, recState: MLXArray) -> (
+            MLXArray, MLXArray, MLXArray
+        ) {
+            let (r, newConvState, newRecState) = linearAttn!.forward(
+                inputLayerNorm(x), convState: convState, recState: recState, mask: nil)
+            let h = x + r
+            return (h + (mlp as! UnaryLayer)(postAttentionLayerNorm(h)), newConvState, newRecState)
+        }
+
+        func attentionPreBody(x: MLXArray) -> (MLXArray, MLXArray, MLXArray, MLXArray) {
+            selfAttn!.projectPreRope(inputLayerNorm(x))
+        }
+
+        func attentionPostBody(x: MLXArray, attention: MLXArray, gate: MLXArray) -> MLXArray {
+            let r = selfAttn!.mergeHeadsAndProject(attention: attention, gate: gate)
+            let h = x + r
+            return h + (mlp as! UnaryLayer)(postAttentionLayerNorm(h))
+        }
+
+        /// Rope, the KV write, and SDPA. None of these can live inside a
+        /// compiled segment: the cache grows every token, and M-RoPE's
+        /// position moves with it.
+        func attentionCacheStep(
+            queries: MLXArray, keys: MLXArray, values: MLXArray,
+            cache: KVCache, positionIds: MLXArray
+        ) -> MLXArray {
+            let attn = selfAttn!
+            let (cosValues, sinValues) = attn.rotaryEmbedding(x: values, positionIds: positionIds)
+            let (rotatedQueries, rotatedKeys) = applyMultimodalRotaryPosEmb(
+                q: queries, k: keys, cos: cosValues, sin: sinValues)
+            return attentionWithCacheUpdate(
+                queries: rotatedQueries,
+                keys: rotatedKeys,
+                values: values,
+                cache: cache,
+                scale: attn.scale,
+                mask: .none
+            )
+        }
     }
 
     final class Model: Module {
@@ -823,19 +982,57 @@ enum Qwen35Language {
         let ssmIdx: Int
         let faIdx: Int
 
+        /// One traced piece of a decode step, split at each full-attention KV write.
+        private let decodeSegments: [CompiledDecodeSegment]
+        private let compiledSegments: CompiledDecodeSegmentCache
+        private var announcedRoute = false
+        private var decodeDecline = "unknown"
+
+        private func noteDecodeRoute(_ message: String) {
+            guard !announcedRoute else { return }
+            announcedRoute = true
+            Self.appendTrace("route \(message)")
+        }
+
+        private static func appendTrace(_ line: String) {
+            let url = URL(fileURLWithPath: "/tmp/qwen35-decode-route.log")
+            let data = Data((line + "\n").utf8)
+            if FileManager.default.fileExists(atPath: url.path),
+                let handle = try? FileHandle(forWritingTo: url)
+            {
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: data)
+            } else {
+                try? data.write(to: url)
+            }
+        }
+
         init(_ args: Qwen35Configuration.TextConfiguration) {
             precondition(args.vocabularySize > 0)
             _embedTokens.wrappedValue = Embedding(
                 embeddingCount: args.vocabularySize, dimensions: args.hiddenSize)
-            _layers.wrappedValue = (0 ..< args.hiddenLayers).map {
+            let builtLayers = (0 ..< args.hiddenLayers).map {
                 DecoderLayer(args, layerIdx: $0)
             }
+            _layers.wrappedValue = builtLayers
             _norm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
 
             self.ssmIdx = 0
             self.faIdx = args.fullAttentionInterval - 1
+
+            let segments = CompiledDecodeSegment.schedule(
+                linearLayers: builtLayers.map(\.isLinear))
+            self.decodeSegments = segments
+            self.compiledSegments = CompiledDecodeSegmentCache(count: segments.count)
+
             super.init()
         }
+
+        /// Scheduled single-token segments. Traces are built on the first decode.
+        var compiledDecodeSegmentCount: Int { decodeSegments.count }
+
+        func releaseCompiledDecode() { compiledSegments.release() }
 
         func callAsFunction(
             _ inputs: MLXArray,
@@ -845,6 +1042,17 @@ enum Qwen35Language {
             applyFinalNorm: Bool = true,
             checkpointAfter: Int? = nil
         ) -> MLXArray {
+            if inputsEmbeds == nil, checkpointAfter == nil, applyFinalNorm,
+                inputs.ndim == 2, inputs.dim(1) == 1,
+                let positionIds, let cache
+            {
+                if let step = decodeStep(inputs, cache, positionIds: positionIds) {
+                    noteDecodeRoute("compiled segments=\(decodeSegments.count)")
+                    return step
+                }
+                noteDecodeRoute("general single-token: \(decodeDecline)")
+            }
+
             var hiddenStates: MLXArray
             if let inputsEmbeds {
                 hiddenStates = inputsEmbeds
@@ -881,6 +1089,118 @@ enum Qwen35Language {
 
             return applyFinalNorm ? norm(hiddenStates) : hiddenStates
         }
+
+        private func segmentBody(at index: Int, _ args: [MLXArray]) -> [MLXArray] {
+            let segment = decodeSegments[index]
+            var hiddenStates = index == 0 ? embedTokens(args[0]) : args[0]
+
+            if let post = segment.attentionPostLayer {
+                hiddenStates = layers[post].attentionPostBody(
+                    x: hiddenStates, attention: args[1], gate: args[2])
+            }
+
+            var states: [MLXArray] = []
+            for (i, layerIndex) in segment.linearLayers.enumerated() {
+                let slot = segment.stateInputOffset + 2 * i
+                let (out, newConvState, newRecState) = layers[layerIndex].linearLayerBody(
+                    x: hiddenStates, convState: args[slot], recState: args[slot + 1])
+                hiddenStates = out
+                states.append(newConvState)
+                states.append(newRecState)
+            }
+
+            if let pre = segment.attentionPreLayer {
+                let (queries, gate, keys, values) = layers[pre].attentionPreBody(x: hiddenStates)
+                return [hiddenStates] + states + [queries, gate, keys, values]
+            }
+
+            if index == decodeSegments.count - 1 {
+                hiddenStates = norm(hiddenStates)
+            }
+            return [hiddenStates] + states
+        }
+
+        /// Single-token text decode through compiled segments. Returns nil when
+        /// the step is not the static shape this schedule assumes.
+        private func decodeStep(
+            _ inputs: MLXArray,
+            _ cache: [KVCache?],
+            positionIds: MLXArray
+        ) -> MLXArray? {
+            guard cache.count == layers.count else {
+                decodeDecline = "cache count \(cache.count)"
+                return nil
+            }
+            if createSSMMask(h: inputs, cache: cache[ssmIdx] as? MambaCache) != nil {
+                decodeDecline = "ssm mask"
+                return nil
+            }
+            guard let faCache = cache[faIdx] else {
+                decodeDecline = "missing full-attention cache"
+                return nil
+            }
+            if case .none = createAttentionMask(h: inputs, cache: faCache) {
+            } else {
+                decodeDecline = "attention mask \(type(of: faCache))"
+                return nil
+            }
+
+            var mambaCaches = [MambaCache?](repeating: nil, count: layers.count)
+            for (i, layer) in layers.enumerated() {
+                if layer.isLinear {
+                    guard let mambaCache = cache[i] as? MambaCache, mambaCache[0] != nil,
+                        mambaCache[1] != nil
+                    else {
+                        decodeDecline = "mamba state layer \(i) \(String(describing: cache[i].map { type(of: $0) }))"
+                        return nil
+                    }
+                    mambaCaches[i] = mambaCache
+                } else {
+                    guard let kv = cache[i], usesPlainAttentionCacheRoute(kv) else {
+                        decodeDecline = "attention cache layer \(i) \(String(describing: cache[i].map { type(of: $0) }))"
+                        return nil
+                    }
+                }
+            }
+
+            var carry = inputs
+            var pendingAttention: [MLXArray] = []
+
+            for (segmentIndex, segment) in decodeSegments.enumerated() {
+                var args: [MLXArray] = [carry] + pendingAttention
+                for layerIndex in segment.linearLayers {
+                    let mambaCache = mambaCaches[layerIndex]!
+                    args.append(mambaCache[0]!)
+                    args.append(mambaCache[1]!)
+                }
+
+                let outputs = compiledSegments.call(
+                    at: segmentIndex, arguments: args
+                ) { [unowned self] segmentArgs in
+                    segmentBody(at: segmentIndex, segmentArgs)
+                }
+
+                carry = outputs[0]
+                for (i, layerIndex) in segment.linearLayers.enumerated() {
+                    let mambaCache = mambaCaches[layerIndex]!
+                    mambaCache[0] = outputs[1 + 2 * i]
+                    mambaCache[1] = outputs[2 + 2 * i]
+                    mambaCache.advance(1)
+                }
+
+                pendingAttention = []
+                if let pre = segment.attentionPreLayer {
+                    let head = segment.attentionOutputOffset
+                    let attention = layers[pre].attentionCacheStep(
+                        queries: outputs[head], keys: outputs[head + 2],
+                        values: outputs[head + 3], cache: cache[pre]!,
+                        positionIds: positionIds)
+                    pendingAttention = [attention, outputs[head + 1]]
+                }
+            }
+
+            return carry
+        }
     }
 
     final class LanguageModel: Module {
@@ -891,6 +1211,12 @@ enum Qwen35Language {
         let textConfig: Qwen35Configuration.TextConfiguration
         let modelType: String
         let kvHeads: [Int]
+
+        var compiledDecodeSegmentCount: Int { model.compiledDecodeSegmentCount }
+
+        func releaseCompiledDecode() { model.releaseCompiledDecode() }
+        private var decodeSamples = 0
+        private var hostMs = 0.0
 
         init(_ config: Qwen35Configuration) {
             self.config = config
@@ -997,6 +1323,8 @@ enum Qwen35Language {
             }
 
             let emitDrafterState = state[mtpEmitFlagKey] ?? false
+            let timeDecode = inputs.dim(1) == 1 && inputsEmbeds == nil
+            let hostStart = timeDecode ? CFAbsoluteTimeGetCurrent() : 0
             let preNormHidden = model(
                 inputs,
                 inputsEmbeds: inputsEmbeds,
@@ -1012,6 +1340,28 @@ enum Qwen35Language {
                 out = lmHead(out)
             } else {
                 out = model.embedTokens.asLinear(out)
+            }
+
+            if timeDecode {
+                hostMs += (CFAbsoluteTimeGetCurrent() - hostStart) * 1000
+                decodeSamples += 1
+                if decodeSamples == 8 || decodeSamples == 48 {
+                    let evalStart = CFAbsoluteTimeGetCurrent()
+                    eval(out)
+                    let evalMs = (CFAbsoluteTimeGetCurrent() - evalStart) * 1000
+                    let line = String(
+                        format: "step %d hostAvg %.1fms forcedEval %.1fms",
+                        decodeSamples, hostMs / Double(decodeSamples), evalMs)
+                    let url = URL(fileURLWithPath: "/tmp/qwen35-decode-route.log")
+                    let data = Data((line + "\n").utf8)
+                    if let handle = try? FileHandle(forWritingTo: url) {
+                        defer { try? handle.close() }
+                        _ = try? handle.seekToEnd()
+                        try? handle.write(contentsOf: data)
+                    } else {
+                        try? data.write(to: url)
+                    }
+                }
             }
 
             if emitDrafterState {
@@ -1081,7 +1431,7 @@ private func qwen35VLMSharedKVOffsets(
 
 // MARK: - Model
 
-public class Qwen35: Module, VLMModel, MtpTarget {
+public class Qwen35: Module, VLMModel, MtpTarget, CompiledDecodeReporting {
     @ModuleInfo(key: "vision_tower") private var visionModel: Qwen3VLVision.VisionModel
     @ModuleInfo(key: "language_model") var languageModel: Qwen35Language.LanguageModel
 
@@ -1095,6 +1445,10 @@ public class Qwen35: Module, VLMModel, MtpTarget {
     }
 
     public var vocabularySize: Int { config.vocabSize }
+
+    public var compiledDecodeSegmentCount: Int { languageModel.compiledDecodeSegmentCount }
+
+    public func releaseCompiledDecode() { languageModel.releaseCompiledDecode() }
 
     public var loraLayers: [Module] {
         languageModel.model.layers

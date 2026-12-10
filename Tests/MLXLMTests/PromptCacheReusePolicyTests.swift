@@ -162,6 +162,51 @@ struct PromptCacheReusePolicyTests {
                 == .appendSuffix(suffixStart: 0, representedTokens: [42]))
     }
 
+    @Test func `ChatML continuation closes the assistant turn then adds the new user`() {
+        let imStart = 98
+        let imEnd = 99
+        let encode: (String) -> [Int] = { text in
+            Array(text.utf8.map { Int($0) })
+        }
+        let open = untrimmableChatMLContinuation(
+            newUserText: "hi",
+            cachedTokens: [1, 2, 3],
+            imStartId: imStart,
+            imEndId: imEnd,
+            encode: encode,
+            enableThinking: false)
+        #expect(open.starts(with: [imEnd] + encode("\n") + [imStart]))
+        let closed = untrimmableChatMLContinuation(
+            newUserText: "hi",
+            cachedTokens: [1, 2, imEnd],
+            imStartId: imStart,
+            imEndId: imEnd,
+            encode: encode,
+            enableThinking: false)
+        #expect(closed.starts(with: [imStart]))
+        #expect(!closed.starts(with: [imEnd]))
+        #expect(closed.count < open.count)
+        #expect(
+            untrimmableChatMLContinuation(
+                newUserText: "hi",
+                cachedTokens: [1],
+                imStartId: nil,
+                imEndId: imEnd,
+                encode: encode,
+                enableThinking: false
+            ).isEmpty)
+    }
+
+    @Test func `untrimmable new-turn suffix is the template delta after the closed prefix`() {
+        let prefix = [1, 2, 3, 4]
+        let prompt = [1, 2, 3, 4, 8, 9, 10]
+        #expect(untrimmableNewTurnSuffixStart(promptTokens: prompt, prefixTokens: prefix) == 4)
+        #expect(untrimmableNewTurnSuffixStart(promptTokens: prefix, prefixTokens: prefix) == nil)
+        #expect(
+            untrimmableNewTurnSuffixStart(promptTokens: [9, 9, 1, 2], prefixTokens: prefix) == nil)
+        #expect(untrimmableNewTurnSuffixStart(promptTokens: prompt, prefixTokens: []) == nil)
+    }
+
     @Test func `a declining protocol rule leaves the standard behavior intact`() {
         struct DecliningRule: PromptCacheReuseRule {
             func reuse(turn: PromptCacheTurn, cache: PromptCacheState) -> PromptCacheReuseDecision?
