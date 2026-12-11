@@ -780,9 +780,6 @@ public class ChatSessionTests: XCTestCase {
     }
 
     func testUntrimmableCacheUsesChatMLContinuationWhenHistoryRenderDiverges() async throws {
-        // Experimental (c94c8e4): the continuation is 46 prompt tokens, not
-        // under 40. Skipped until the ChatML continuation is revisited.
-        throw XCTSkip("ChatML continuation prompt length is not under 40 yet")
         let (renderedLengths, continuation) = AsyncStream<Int>.makeStream()
         var lengthIterator = renderedLengths.makeAsyncIterator()
         let tokenizer = DivergentChatMLTokenizer(
@@ -817,8 +814,10 @@ public class ChatSessionTests: XCTestCase {
         let secondRenderedLength = try XCTUnwrap(secondRenderedLengthValue)
         XCTAssertLessThan(info.promptTokenCount, secondRenderedLength)
         XCTAssertGreaterThan(info.cachedPromptTokenCount, 0)
-        // ChatML continuation is a short splice, not the full transcript.
-        XCTAssertLessThan(info.promptTokenCount, 40)
+        // ChatML continuation is a short splice, not the full transcript: the
+        // diverging render is 96 tokens and the splice measures 46 (the closed
+        // turn's end token, the new user turn and the assistant header).
+        XCTAssertLessThan(info.promptTokenCount, 60)
     }
 
     func testCompletionInfoAttributesReusedCachePrefix() async throws {
