@@ -912,11 +912,22 @@ final class Qwen4ExpQSAIndexer: Module {
 
     func callAsFunction(
         _ hiddenStates: MLXArray, cache: QSAKVCache?, positionIds: MLXArray?
-    ) -> MLXArray? {
+    ) -> QSASelection {
         fromProjected(indexQkProj(hiddenStates), cache: cache, positionIds: positionIds)
     }
 
-    func fromProjected(_ qk: MLXArray, cache: QSAKVCache?, positionIds: MLXArray?) -> MLXArray? {
+    /// The QSA row mask, plus (single-row calls only) the selected blocks as
+    /// token indices, so the attention can gather instead of scanning the whole
+    /// cache (oMLX `contiguous_causal_gathered_qsa_decode`).
+    struct QSASelection {
+        let mask: MLXArray?
+        /// [1, tokenBudget] int32, chronological; nil when the call is dense.
+        let gatheredTokens: MLXArray?
+    }
+
+    func fromProjected(
+        _ qk: MLXArray, cache: QSAKVCache?, positionIds: MLXArray?
+    ) -> QSASelection {
         let B = qk.dim(0)
         let S = qk.dim(1)
         let pastLen = cache?.offset ?? 0
@@ -943,7 +954,7 @@ final class Qwen4ExpQSAIndexer: Module {
         let keyLen = rawKeys.dim(1)
         let maxCompleteBlocks = keyLen / compressRatio
         if maxCompleteBlocks <= blockTopk {
-            return nil
+            return QSASelection(mask: nil, gatheredTokens: nil)
         }
 
         query = rotaryAtPositions(
@@ -1002,11 +1013,31 @@ final class Qwen4ExpQSAIndexer: Module {
         let causal = tokenIndices.reshaped([1, 1, keyLen]) .< queryEnds.reshaped([1, S, 1])
         let useSparse = completeCounts .> blockTopk
         selectedTokens = MLX.where(useSparse.reshaped([1, S, 1]), selectedTokens .|| tail, causal)
-        return selectedTokens.expandedDimensions(axis: 1)
+        guard S == 1 else {
+            return QSASelection(mask: selectedTokens.expandedDimensions(axis: 1), gatheredTokens: nil)
+        }
+        // The same rows the mask allows, in chronological order: the top
+        // `blockTopk` complete blocks expanded, then the incomplete tail.
+        let blocks = MLX.sorted(selected[0, 0, 0...], axis: -1)
+        let offsets = MLXArray(Int32(0) ..< Int32(compressRatio))
+        var gathered = (blocks.reshaped([-1, 1]) * Int32(compressRatio) + offsets)
+            .flattened()
+            .reshaped([1, -1])
+        if keyLen - completeKeyLen > 0 {
+            gathered = concatenated(
+                [gathered, MLXArray(Int32(completeKeyLen) ..< Int32(keyLen)).reshaped([1, -1])],
+                axis: -1)
+        }
+        return QSASelection(
+            mask: selectedTokens.expandedDimensions(axis: 1), gatheredTokens: gathered)
     }
 }
 
 final class Qwen4ExpAttention: Module {
+    /// `NOVAMLX_QWEN4_QSA_GATHER=0` keeps the dense masked attention.
+    nonisolated(unsafe) static var qsaGatherEnabled =
+        ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_QSA_GATHER"] != "0"
+
     let attentionHeads: Int
     let kvHeads: Int
     let scale: Float
@@ -1067,8 +1098,9 @@ final class Qwen4ExpAttention: Module {
         let B = x.dim(0)
         let L = x.dim(1)
         let qsaCache = cache as? QSAKVCache
+        let selection = indexer(x, cache: qsaCache, positionIds: positionIds)
         var attnMask = mask
-        if let qsa = indexer(x, cache: qsaCache, positionIds: positionIds) {
+        if let qsa = selection.mask {
             switch mask {
             case .none, .causal:
                 attnMask = .array(qsa)
@@ -1113,6 +1145,27 @@ final class Qwen4ExpAttention: Module {
             let offset = cache?.ropeOffset
             queries = applyRotaryPosition(rope, to: queries, offset: offset)
             keys = applyRotaryPosition(rope, to: keys, offset: offset)
+        }
+
+        // oMLX `contiguous_causal_gathered_qsa_decode`: a decode row attends to
+        // the selected blocks only, so its cost is bounded by the token budget
+        // instead of the cache length.
+        if L == 1, let tokens = selection.gatheredTokens,
+            Self.qsaGatherEnabled, let qsa = cache as? QSAKVCache,
+            type(of: qsa) == QSAKVCache.self,
+            qsa.positionDelta == 0
+        {
+            let (cachedKeys, cachedValues) = qsa.update(keys: keys, values: values)
+            let rows = tokens.flattened()
+            let gathered = attentionWithCacheUpdate(
+                queries: queries,
+                keys: cachedKeys.transposed(0, 2, 1, 3)[0..., rows, 0..., 0...]
+                    .transposed(0, 2, 1, 3),
+                values: cachedValues.transposed(0, 2, 1, 3)[0..., rows, 0..., 0...]
+                    .transposed(0, 2, 1, 3),
+                cache: nil, scale: scale, mask: .none
+            )
+            return oProj(sigmoidMultiply(gathered.transposed(0, 2, 1, 3).reshaped(B, L, -1), gate))
         }
 
         let output = attentionWithCacheUpdate(
