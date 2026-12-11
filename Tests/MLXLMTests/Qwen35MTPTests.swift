@@ -418,7 +418,9 @@ struct Qwen35MTPRegistrationTests {
             configuration: Data(qwen35StandaloneMTPConfigJSON().utf8),
             modelType: "qwen3_5_mtp")
         #expect(standalone is MLXLLM.Qwen35MTPDraftModel)
-        #expect(standalone.maximumBlockSize == 2)
+        // 790e812 raised the text drafter's ladder to depth 4 (measured on the
+        // 27B oQ8e); the registration still reports that ceiling.
+        #expect(standalone.maximumBlockSize == 4)
         #expect(standalone.requiresPromptPrefill)
         #expect(!standalone.requiresSharedTargetKV)
         #expect(standalone.requiresGreedySampling)
