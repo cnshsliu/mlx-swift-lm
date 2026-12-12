@@ -2711,6 +2711,16 @@ public class Qwen4ExpModel: Module, LLMModel, KVCacheDimensionProvider {
             ?? fuseInjectIfUniform(canonicalizeRMSNorm(nested), text: text)
         text.attachNativeMtp(from: nested)
         if isFP8 { quantizeRequantizedExperts(text: text, weights: nested) }
+        if ProcessInfo.processInfo.environment["NOVA_Q4_SANITIZE_DEBUG"] == "1" {
+            let injectKeys = nested.keys.filter { $0.contains("block_inject_weight") }.count
+            let layers = text.model.layers
+            let moduleInject = [layers.first?.attnHyper.blockInject != nil,
+                                layers.first?.mlpHyper.blockInject != nil]
+            print("Q4-SANITIZE-DEBUG keys=\(nested.count) injectKeys=\(injectKeys)"
+                + " moduleHasInject(attn,mlp)=\(moduleInject)"
+                + " isFP8=\(isFP8) mlxLm=\(nested.keys.contains { $0.contains(".ngram_embedding.") })"
+                + " text=\(ObjectIdentifier(text)) model=\(ObjectIdentifier(text.model))")
+        }
         return nested
     }
 
