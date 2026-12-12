@@ -1246,7 +1246,7 @@ final class Qwen4ExpAttention: Module {
         // oMLX `contiguous_causal_gathered_qsa`: a verify window attends to the
         // rows each of its queries selected, so the gather width is the token
         // budget rather than the cache length.
-        if L > 1, Self.qsaGatherEnabled, Self.qsaGatherWindowEnabled, B == 1, L <= Qwen4AttnFused.maxRows,
+        if L >= 1, Self.qsaGatherEnabled, (L == 1 || Self.qsaGatherWindowEnabled), B == 1, L <= Qwen4AttnFused.maxRows,
             let selected = selection.gatheredRows, let valid = selection.gatheredValid,
             let qsa = cache as? QSAKVCache, type(of: qsa) == QSAKVCache.self,
             qsa.positionDelta == 0
@@ -1321,6 +1321,16 @@ final class Qwen4ExpAttention: Module {
         guard linears.count == 4 else {
             Self.lastDecline = "notQuantized(\(linears.count)/4)"
             return nil
+        }
+        // oMLX arms `vk_group_sg8` for 4..8 rows before the row-exact tile group:
+        // one pass over all four weight banks, and it also folds the gate/up-style
+        // second matrix. Falls through to `RowExactQMV` when the tuple is not one
+        // of the captured group kernels.
+        if rows >= Qwen4VerifyQMM.sg8MinRows, rows <= Qwen4VerifyQMM.sg8MaxRows,
+            let grouped = Qwen4VerifyQMM.sg8Group(linears, x.reshaped([rows, x.dim(-1)])),
+            grouped.count == linears.count
+        {
+            return grouped
         }
         let (rowsPerGroup, rps) = Self.fusedTile(rows: rows)
         let unrolled = rows > 1

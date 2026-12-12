@@ -38,8 +38,8 @@ public enum Qwen4VerifyQMM {
 
     /// oMLX `_MIN_SG8_ROUTE_N`, `_SG8_MIN_ROWS`, `_SUM_GROUP`.
     static let minSG8RouteN = 1024
-    static let sg8MinRows = 4
-    static let sg8MaxRows = 8
+    public static let sg8MinRows = 4
+    public static let sg8MaxRows = 8
     static let sumGroup = 64
 
     private static let lock = NSLock()
