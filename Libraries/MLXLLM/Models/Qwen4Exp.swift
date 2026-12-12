@@ -1707,6 +1707,7 @@ final class Qwen4ExpGatedResidual: Module {
             let w = hcKernelWeights(hyperInput.dtype),
             let r = HyperConnectionFused.forward(w, hyperInput, write: (pending.branch, pending.gate))
         {
+            HyperConnectionFused.writeRounds += 1
             return (r.0, r.1, r.2 ?? hyperInput[0..., 0..., 0 ..< 1] * 0)
         }
         let written = Qwen4ExpDecoderLayer.write(hyperInput, pending.branch, pending.gate)
