@@ -587,6 +587,17 @@ final class Qwen4ExpRMSNorm: Module {
         return (scale, ones)
     }
 
+    /// The float32 `1 + w` the fused attention kernel reads.
+    func floatScale() -> MLXArray {
+        if let hit = fusedScale, hit.source === weight { return hit.scale }
+        let scale = (1 + weight.asType(.float32)).contiguous()
+        eval(scale)
+        fusedScale = (weight, scale)
+        return scale
+    }
+
+    private var fusedScale: (source: MLXArray, scale: MLXArray)?
+
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         // mlx-lm qwen4_exp RMSNorm: fast rms_norm accumulates in float32 inside the
         // kernel; `1 + w` is applied in the input dtype.
@@ -1175,6 +1186,133 @@ final class Qwen4ExpAttention: Module {
         .reshaped(B, L, -1)
 
         return oProj(sigmoidMultiply(output, gate))
+    }
+
+    /// `inv_freq` and the MRoPE axis of every frequency pair, built once.
+    private var attnTables: (invFreq: MLXArray, selector: MLXArray)?
+    private func frequencyTables() -> (MLXArray, MLXArray) {
+        if let hit = attnTables { return hit }
+        let half = max(1, rotaryDims / 2)
+        let idx = MLXArray(Array(0 ..< half)).asType(.float32)
+        let invFreq = (1.0 / MLX.pow(MLXArray(ropeTheta), idx * (2.0 / Float(rotaryDims))))
+            .contiguous()
+        let selector = MLXArray(qwen4MRoPEAxes(sections: mropeSection, half: half)).contiguous()
+        eval(invFreq, selector)
+        attnTables = (invFreq, selector)
+        return (invFreq, selector)
+    }
+
+    /// oMLX `_fused_tile`.
+    static func fusedTile(rows: Int) -> (Int, Int) {
+        if rows == 1 { return (1, 2) }
+        return rows % 2 == 0 ? (2, 4) : (1, 4)
+    }
+
+    /// The four projections of a row group in one launch (oMLX runs
+    /// `row_exact_qmv.quantized_linears_tiled` over the stacked q/k/v/index
+    /// bank). Nil when they do not share a transcribed layout.
+    private func projectedTogether(_ x: MLXArray, rows: Int) -> [MLXArray]? {
+        let linears = [qProj, kProj, vProj, indexer.indexQkProj].compactMap { $0 as? QuantizedLinear }
+        guard linears.count == 4 else {
+            Self.lastDecline = "notQuantized(\(linears.count)/4)"
+            return nil
+        }
+        let (rowsPerGroup, rps) = Self.fusedTile(rows: rows)
+        let unrolled = rows > 1
+            && RowExactQMV.unrolledTileOk(
+                bits: linears[0].bits, rps: rps, rowsPerGroup: rowsPerGroup)
+        let out = RowExactQMV.linearsTiled(
+            linears, x, rowsPerGroup: rowsPerGroup, rps: rps, unrolled: unrolled)
+        if out == nil {
+            let k = x.dim(-1)
+            Self.lastDecline = "rowExactGroup[qn=\(linears[0].weight.dim(0)) bits=\(linears.map { $0.bits })"
+                + " supported=\(linears.map { RowExactQMV.kernelSupported($0, k: k, dtype: x.dtype) })"
+                + " w=\(linears[0].weight.shape)\(linears[0].weight.dtype)"
+                + " sc=\(linears[0].scales.shape)\(linears[0].scales.dtype)"
+                + " bi=\(String(describing: linears[0].biases?.dtype)) mode=\(linears[0].mode) ndim=\(linears[0].weight.ndim)"
+                + " tile=(\(rowsPerGroup),\(rps)) rows=\(rows)]"
+        }
+        return out
+    }
+
+    /// oMLX `_fused_forward`: for 1..16 dense rows, the q/k norms and MRoPE in
+    /// one launch and SDPA with the gate in a pair, with the projections and
+    /// `o_proj` row-exact through `RowExactQMV`. Nil when the call must take the
+    /// composed path.
+    /// Why the fused path declined last, for tests and the profiler.
+    nonisolated(unsafe) public static var lastDecline = "n/a"
+
+    func fusedCall(
+        _ x: MLXArray, selection: Qwen4ExpQSAIndexer.QSASelection,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?, positionIds: MLXArray?
+    ) -> MLXArray? {
+        let rows = x.dim(1)
+        guard Qwen4AttnFused.available, x.dim(0) == 1, rows >= 1,
+            rows <= Qwen4AttnFused.maxRows,
+            qNorm.groupSize == nil, kNorm.groupSize == nil, qNorm.eps == kNorm.eps,
+            positionIds == nil || positionIds!.ndim != 3,
+            x.dtype == .bfloat16 || x.dtype == .float16,
+            let qsa = cache as? QSAKVCache, type(of: qsa) == QSAKVCache.self,
+            qsa.positionDelta == 0,
+            // The dense arm only: the indexer selects every block.
+            selection.mask == nil, selection.gatheredTokens == nil
+        else {
+            Self.lastDecline = "gate"
+            return nil
+        }
+        let past = qsa.offset
+        guard let plan = Qwen4AttnFused.rowPlan(firstKeys: past + 1, lastKeys: past + rows) else {
+            Self.lastDecline = "rowPlan"
+            return nil
+        }
+        guard let projected = projectedTogether(x.reshaped([rows, x.dim(-1)]), rows: rows) else {
+            return nil  // projectedTogether recorded the reason
+        }
+        guard projected.count == 4 else {
+            Self.lastDecline = "projectedCount"
+            return nil
+        }
+        let qOut = projected[0]
+        let kOut = projected[1]
+        let vOut = projected[2]
+        let indexOut = projected[3]
+        // oMLX `indexer.from_projected` on the fused index projection: the append
+        // of the index keys, whose selection must still be "everything".
+        if indexer.fromProjected(
+            indexOut.reshaped([1, rows, indexer.nHeads + indexer.kvHeads, indexer.headDim]),
+            cache: qsa, positionIds: nil).mask != nil
+        {
+            Self.lastDecline = "sparseAfterFusedIndex"
+            return nil
+        }
+        let (invFreq, selector) = frequencyTables()
+        let positions = broadcast(
+            MLXArray(Array((past ..< (past + rows)).map(Int32.init))).reshaped([1, rows]),
+            to: [3, 1, rows])
+        let (queries, keys) = Qwen4AttnFused.prepQK(
+            qProj: qOut, kProj: kOut, qScale: qNorm.floatScale(), kScale: kNorm.floatScale(),
+            eps: qNorm.eps, positionIds: positions, invFreq: invFreq, positionSelector: selector,
+            heads: attentionHeads, kvHeads: kvHeads, headDim: headDim, rotaryDim: rotaryDims)
+        let gate = sigmoid(
+            qOut.reshaped([rows, attentionHeads, 2 * headDim]).split(parts: 2, axis: -1)[1]
+                .reshaped([rows, -1]))
+        let (cachedKeys, cachedValues) = qsa.update(
+            keys: keys, values: vOut.reshaped([1, rows, kvHeads, headDim]).transposed(0, 2, 1, 3))
+        let attn = Qwen4AttnFused.denseSDPAGate(
+            queries: queries, keys: cachedKeys, values: cachedValues, gate: gate, scale: scale,
+            plan: plan)
+        // `o_proj`, row-exact (oMLX `_fused_output`).
+        let (rowsPerGroup, rps) = Self.fusedTile(rows: rows)
+        if let o = oProj as? QuantizedLinear,
+            let y = RowExactQMV.linearsTiled(
+                [o], attn, rowsPerGroup: rowsPerGroup, rps: rps,
+                unrolled: rows > 1
+                    && RowExactQMV.unrolledTileOk(
+                        bits: o.bits, rps: rps, rowsPerGroup: rowsPerGroup))?.first
+        {
+            return y.reshaped([1, rows, o.weight.dim(0)])
+        }
+        return oProj(attn.reshaped([1, rows, attentionHeads * headDim]))
     }
 }
 
