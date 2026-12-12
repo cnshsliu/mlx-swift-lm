@@ -115,7 +115,7 @@ public enum RowExactQMV {
     // MARK: - Eligibility and geometry
 
     /// oMLX `_kernel_supported`, on the shapes rather than the module.
-    static func kernelSupported(_ linear: QuantizedLinear, k: Int, dtype: DType) -> Bool {
+    public static func kernelSupported(_ linear: QuantizedLinear, k: Int, dtype: DType) -> Bool {
         guard linear.mode == .affine, supportedBits.contains(linear.bits),
             supportedGroupSizes.contains(linear.groupSize), linear.biases != nil,
             dtype == .bfloat16 || dtype == .float16,
@@ -135,7 +135,7 @@ public enum RowExactQMV {
     }
 
     /// oMLX `_launch_geometry`: (rows per threadgroup, columns per simdgroup).
-    static func launchGeometry(bits: Int, fast: Bool, n: Int, rows: Int, k: Int)
+    public static func launchGeometry(bits: Int, fast: Bool, n: Int, rows: Int, k: Int)
         -> (rowsPerGroup: Int, rps: Int)
     {
         if (n + 2 * defaultRPS - 1) / (2 * defaultRPS) < sharedRowsMinTiles { return (1, defaultRPS) }
