@@ -132,9 +132,11 @@ final class Qwen3NextCompiledDecodeTests: XCTestCase {
             XCTAssertEqual(compiled.offsets, general.offsets)
             XCTAssertEqual(compiled.offsets, [0, 5, 0, 5])
             if dtype == .float16 {
-                XCTAssertGreaterThan(model.model.compiledDecodeSegmentCount, 0)
+                XCTAssertGreaterThan(model.model.compiledDecodeTraceCount, 0)
             } else {
-                XCTAssertEqual(model.model.compiledDecodeSegmentCount, 0)
+                // bf16 stays on the general path: the schedule exists, no trace is built.
+                XCTAssertGreaterThan(model.model.compiledDecodeSegmentCount, 0)
+                XCTAssertEqual(model.model.compiledDecodeTraceCount, 0)
             }
         }
     }
@@ -159,7 +161,7 @@ final class Qwen3NextCompiledDecodeTests: XCTestCase {
         XCTAssertEqual(fallback.logits, general.logits)
         XCTAssertEqual(fallback.cacheState, general.cacheState)
         XCTAssertEqual(fallback.offsets, general.offsets)
-        XCTAssertEqual(model.model.compiledDecodeSegmentCount, 0)
+        XCTAssertEqual(model.model.compiledDecodeTraceCount, 0)
     }
 
     func testQuantizedWeightsCompileAndMatchExactly() throws {

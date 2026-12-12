@@ -529,6 +529,11 @@ public class Qwen3NextModelInner: Module {
     /// Number of scheduled single-token compiled segments (traced lazily on first decode).
     var compiledDecodeSegmentCount: Int { decodeSegments.count }
 
+    /// Number of segments whose trace has actually been built. A dtype or a
+    /// cache route that the compiled path refuses never builds one, so the
+    /// "did it stay on the general path" tests read this, not the schedule.
+    var compiledDecodeTraceCount: Int { compiledSegments.compiledCount }
+
     func releaseCompiledDecode() { compiledSegments.release() }
 
     init(_ args: Qwen3NextConfiguration) {
@@ -743,6 +748,8 @@ public class Qwen3NextModel: Module, LLMModel, KVCacheDimensionProvider, Compile
     }
 
     public var compiledDecodeSegmentCount: Int { model.compiledDecodeSegmentCount }
+
+    public var compiledDecodeTraceCount: Int { model.compiledDecodeTraceCount }
 
     public func releaseCompiledDecode() { model.releaseCompiledDecode() }
 

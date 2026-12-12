@@ -1074,6 +1074,9 @@ public class Qwen35TextModelInner: Module {
     /// Number of scheduled single-token compiled segments (traced lazily on first decode).
     var compiledDecodeSegmentCount: Int { decodeSegments.count }
 
+    /// Segments whose trace was actually built (see Qwen3Next's comment).
+    var compiledDecodeTraceCount: Int { compiledSegments.compiledCount }
+
     func releaseCompiledDecode() {
         compiledSegments.release()
         verifyCompiledSegments.release()
@@ -1830,6 +1833,8 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider, Compil
     }
 
     public var compiledDecodeSegmentCount: Int { model.compiledDecodeSegmentCount }
+
+    public var compiledDecodeTraceCount: Int { model.compiledDecodeTraceCount }
 
     public func releaseCompiledDecode() { model.releaseCompiledDecode() }
 

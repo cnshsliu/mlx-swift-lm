@@ -182,8 +182,8 @@ struct MixedPrecisionQuantLoadTests {
         }
     }
 
-    @Test("Ignoring the per-module overrides fails loudly, not silently")
-    func globalOnlyQuantizationFailsLoudly() throws {
+    @Test("A global-only config still decodes the per-module payload correctly")
+    func globalOnlyQuantizationFollowsTheCheckpoint() throws {
         let config = try tinyUnifiedConfig()
         let reference = Gemma4Unified(config)
         let (arrays, mlpPaths, _) = makeCheckpoint(model: reference)
@@ -192,10 +192,39 @@ struct MixedPrecisionQuantLoadTests {
         let directory = try writeCheckpoint(arrays)
         defer { try? FileManager.default.removeItem(at: directory) }
 
-        // A loader that applies only the global 4-bit settings would build
-        // 4-bit MLP modules whose packed shapes cannot hold the checkpoint's
-        // 8-bit payload. That must surface as a load error — decoding the
-        // 8-bit payload as 4-bit would produce garbage logits downstream.
+        // This used to assert that such a load must throw. It no longer can:
+        // `loadWeights` now infers the affine spec from the packed shapes
+        // (`inferAffineQuantSpec` in Load.swift, "Checkpoint scales/packed weight
+        // win over config"), so a caller that passes only the global 4-bit block
+        // gets the checkpoint's real 8-bit MLP modules instead of either an error
+        // or a mis-decoded tensor. The guarantee the original test cared about is
+        // the one asserted here: nothing is silently decoded with the wrong bits.
+        let model = Gemma4Unified(config)
+        try loadWeights(
+            modelDirectory: directory, model: model,
+            quantization: .init(groupSize: Self.groupSize, bits: 4))
+        let modules = Dictionary(uniqueKeysWithValues: model.leafModules().flattened())
+        for path in mlpPaths {
+            let quantized = try #require(modules[path] as? QuantizedLinear, "\(path) quantized")
+            #expect(quantized.bits == 8, "\(path) must follow the checkpoint, not the config")
+            #expect(quantized.groupSize == Self.groupSize)
+        }
+    }
+
+    @Test("An unreconcilable payload fails loudly instead of truncating")
+    func unreconcilableQuantizationThrows() throws {
+        let config = try tinyUnifiedConfig()
+        let reference = Gemma4Unified(config)
+        var (arrays, mlpPaths, _) = makeCheckpoint(model: reference)
+        #expect(!mlpPaths.isEmpty)
+        // Break the shape relation: 8-bit groups that do not tile the input
+        // dimension, so neither the config nor inference can describe the tensor.
+        let first = try #require(mlpPaths.first)
+        arrays["\(first).scales"] = MLXArray.zeros([1, 7], dtype: .float32)
+
+        let directory = try writeCheckpoint(arrays)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
         let model = Gemma4Unified(config)
         #expect(throws: (any Error).self) {
             try loadWeights(
@@ -204,3 +233,4 @@ struct MixedPrecisionQuantLoadTests {
         }
     }
 }
+
