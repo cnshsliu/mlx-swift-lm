@@ -154,6 +154,86 @@ public enum HyperConnectionFused {
             && chunks <= v2UpThreads
     }
 
+    /// oMLX `fused_forward(module, hyper_input, write=(branch, gate))`: the
+    /// pending residual add is applied inside the norm launch, and the *written*
+    /// stream is what the module returns as its passthrough. `(mixed, written,
+    /// inject)`; nil when the write does not qualify (mixed dtypes or shapes).
+    public static func forward(
+        _ w: Weights, _ hyperInput: MLXArray, write: (branch: MLXArray, gate: MLXArray)
+    ) -> (MLXArray, MLXArray, MLXArray?)? {
+        let dtype = hyperInput.dtype
+        let hc = w.hc, hidden = w.hidden, width = hc * hidden
+        guard isEnabled, hyperInput.ndim == 3, dtype == w.normWeight.dtype,
+            hyperInput.dim(2) == width, write.branch.ndim == 3,
+            write.branch.shape == [hyperInput.dim(0), hyperInput.dim(1), hidden],
+            write.gate.shape == [hyperInput.dim(0), hyperInput.dim(1), hc],
+            write.branch.dtype == dtype, write.gate.dtype == dtype
+        else { return nil }
+        let batch = hyperInput.dim(0), seq = hyperInput.dim(1)
+        let rows = batch * seq
+        guard rows >= 1, rows <= maxRows else { return nil }
+        let flat = hyperInput.reshaped([rows, width])
+        let branch = write.branch.reshaped([rows, hidden])
+        let gate = write.gate.reshaped([rows, hc])
+        // Decode keeps `metal::rsqrt` so a row matches the unfused decode norm.
+        let source = rows == 1
+            ? HyperConnectionFusedKernels.writeNormDecode
+            : HyperConnectionFusedKernels.writeNorm
+        let wn = kernel(
+            "nova_qwen4_hc_fused_write_norm",
+            inputs: ["x", "branch", "gate", "w", "eps"], outputs: ["y_out", "xn"],
+            source: source, header: "")
+        let r = wn(
+            [flat, branch, gate, w.normWeight, w.eps],
+            template: [("T", dtype), ("K", width), ("H", hidden), ("HC", hc)],
+            grid: (256, hc, rows), threadGroup: (256, 1, 1),
+            outputShapes: [[rows, width], [rows, width]], outputDTypes: [dtype, dtype])
+        let written = r[0].reshaped([batch, seq, width])
+        // The rest of the block runs on the normed stream, which the plain
+        // forward would have computed from the written input; feeding it through
+        // `down` / `up` keeps every downstream bit identical.
+        guard let (mixed, injection) = forwardFromNormed(w, r[1], rows: rows, batch: batch, seq: seq)
+        else { return nil }
+        return (mixed, written, injection)
+    }
+
+    /// The down / up launches on an already-normalized stream. Split out so the
+    /// deferred-write path can reuse them without renormalizing.
+    private static func forwardFromNormed(
+        _ w: Weights, _ normed: MLXArray, rows: Int, batch: Int, seq: Int
+    ) -> (MLXArray, MLXArray?)? {
+        let dtype = normed.dtype
+        let hc = w.hc, hidden = w.hidden, lowrank = w.lowrank, width = hc * hidden
+        let hasInject = w.inject != nil
+        let inj = w.inject ?? w.down
+        let downK = kernel(
+            "nova_qwen4_hc_fused_down", inputs: ["xn"] + weightNames,
+            outputs: ["act", "inj"], source: k.down, header: k.header)
+        let d = downK(
+            [normed] + w.down.arrays + inj.arrays,
+            template: [
+                ("T", dtype), ("BITS_D", w.down.bits), ("BITS_I", inj.bits),
+                ("GS_D", w.down.groupSize), ("GS_I", inj.groupSize), ("K", width),
+                ("R", lowrank), ("HC", hc), ("INJ", hasInject ? 1 : 0),
+            ],
+            grid: (32, 8 * (lowrank / 8 + 1), rows), threadGroup: (32, 8, 1),
+            outputShapes: [[rows, lowrank], [rows, hc]], outputDTypes: [dtype, dtype])
+        let upK = kernel(
+            "nova_qwen4_hc_fused_up", inputs: ["xn", "act", "up_w", "up_s", "up_b"],
+            outputs: ["mixed"], source: k.up, header: k.header)
+        let mixed = upK(
+            [normed, d[0]] + w.up.arrays,
+            template: [
+                ("T", dtype), ("BITS_U", w.up.bits), ("GS_U", w.up.groupSize), ("K", width),
+                ("R", lowrank), ("HC", hc), ("H", hidden),
+            ],
+            grid: (256, hidden / 64, rows), threadGroup: (256, 1, 1),
+            outputShapes: [[rows, hidden]], outputDTypes: [dtype])[0]
+        return (
+            mixed.reshaped([batch, seq, hidden]),
+            hasInject ? d[1].reshaped([batch, seq, hc]) : nil)
+    }
+
     /// oMLX `fused_forward` without the deferred write: `(mixed [B, S, H],
     /// inject [B, S, hc] or nil)` for `hyperInput` `[B, S, hc * H]`, or nil when
     /// the call falls outside the kernels (disabled, rows, dtype).

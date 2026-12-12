@@ -573,4 +573,81 @@ inline float hc_load_vector_tg(const threadgroup T* x, thread float* xt) {
 
 """#
 
+
+    /// oMLX `_WN_SOURCE`: the pending residual write folded into the norm kernel
+    /// (`write=` path). Writes `y = x + T(branch * gate)` to `y_out` and normalizes the
+    /// written stream in the same launch.
+    static let writeNorm = #"""
+    const uint row = threadgroup_position_in_grid.z;
+    const uint s = threadgroup_position_in_grid.y;
+    const uint t = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    threadgroup float part[8];
+    constexpr int PER = (H + 255) / 256;
+    const size_t base = (size_t)row * K + (size_t)s * H;
+    const device T* bp = branch + (size_t)row * H;
+    const float g = float(gate[(size_t)row * HC + s]);
+    const device T* wp = w + (size_t)s * H;
+    float v[PER];
+    float ss = 0.0f;
+    for (int i = 0; i < PER; ++i) {
+        const int k = t + i * 256;
+        v[i] = 0.0f;
+        if (k < H) {
+            const T y = T(float(x[base + k]) + float(T(float(bp[k]) * g)));
+            y_out[base + k] = y;
+            v[i] = float(y);
+        }
+        ss += v[i] * v[i];
+    }
+    ss = simd_sum(ss);
+    if (lane == 0) part[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (int i = 0; i < 8; ++i) tot += part[i];
+    const float inv = metal::precise::rsqrt(tot / float(H) + eps[0]);
+    for (int i = 0; i < PER; ++i) {
+        const int k = t + i * 256;
+        if (k < H) xn[base + k] = T(v[i] * inv * (1.0f + float(wp[k])));
+    }
+"""#
+
+    /// oMLX `_WND_SOURCE`: the decode variant, which keeps `metal::rsqrt` so a row
+    /// matches the unfused decode norm bit for bit.
+    static let writeNormDecode = #"""
+    const uint row = threadgroup_position_in_grid.z;
+    const uint s = threadgroup_position_in_grid.y;
+    const uint t = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    threadgroup float part[8];
+    constexpr int PER = (H + 255) / 256;
+    const size_t base = (size_t)row * K + (size_t)s * H;
+    const device T* bp = branch + (size_t)row * H;
+    const float g = float(gate[(size_t)row * HC + s]);
+    const device T* wp = w + (size_t)s * H;
+    float v[PER];
+    float ss = 0.0f;
+    for (int i = 0; i < PER; ++i) {
+        const int k = t + i * 256;
+        v[i] = 0.0f;
+        if (k < H) {
+            const T y = T(float(x[base + k]) + float(T(float(bp[k]) * g)));
+            y_out[base + k] = y;
+            v[i] = float(y);
+        }
+        ss += v[i] * v[i];
+    }
+    ss = simd_sum(ss);
+    if (lane == 0) part[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (int i = 0; i < 8; ++i) tot += part[i];
+    const float inv = metal::rsqrt(tot / float(H) + eps[0]);
+    for (int i = 0; i < PER; ++i) {
+        const int k = t + i * 256;
+        if (k < H) xn[base + k] = T(v[i] * inv * (1.0f + float(wp[k])));
+    }
+"""#
 }
