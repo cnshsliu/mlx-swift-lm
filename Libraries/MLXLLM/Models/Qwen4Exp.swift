@@ -1049,6 +1049,19 @@ final class Qwen4ExpQSAIndexer: Module {
         let causal = tokenIndices.reshaped([1, 1, keyLen]) .< queryEnds.reshaped([1, S, 1])
         let useSparse = completeCounts .> blockTopk
         selectedTokens = MLX.where(useSparse.reshaped([1, S, 1]), selectedTokens .|| tail, causal)
+        // oMLX `_row_exact_gathered_verify_eligible`: the selection is built from
+        // the index cache, so it is only usable while that cache and the row cache
+        // agree. When they diverge (a caller that advanced KV without the indexer,
+        // or a rolled-back cache) the gathered row list would be shorter than the
+        // keys and the mask cannot broadcast - measured as a hard
+        // `broadcast_shapes (1,1,2,3002) vs (1,16,2,3004)` trap at a 3000-token
+        // cache. Decline instead.
+        if let cache, cache.offset > 0,
+            cache.indexKeys?.dim(1) != cache.offset
+                || cache.indexPositionIds?.dim(-1) != cache.offset
+        {
+            return QSASelection(mask: selectedTokens.expandedDimensions(axis: 1), gatheredTokens: nil)
+        }
         let pastBudget = (cache?.offset ?? 0) + S > tokenBudget
         // oMLX `batched_causal_block_selection`: every row gets its own
         // chronological token list plus the validity of each slot (a row early in
