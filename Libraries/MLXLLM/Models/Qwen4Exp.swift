@@ -1573,6 +1573,13 @@ final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     }
 }
 
+/// A residual write that has not been applied yet (oMLX `write=(branch, gate)`):
+/// `branch` [B, S, hidden] scaled per stream by `gate` [B, S, hc_count].
+public struct Qwen4PendingWrite {
+    public let branch: MLXArray
+    public let gate: MLXArray
+}
+
 final class Qwen4ExpGatedResidual: Module {
     let hcCount: Int
     let hiddenSize: Int
@@ -1642,6 +1649,25 @@ final class Qwen4ExpGatedResidual: Module {
             "input_mix_weight_down": Linear(hcCount * hiddenSize, lowrank + hcCount, bias: false)
         ]))
         _blockInject.wrappedValue = nil
+    }
+
+    /// oMLX `write=`: the pending write is applied inside the norm kernel and the
+    /// *written* stream is the passthrough. Falls back to the eager write plus the
+    /// ordinary path when the kernels decline.
+    func callAsFunction(
+        _ hyperInput: MLXArray, write pending: Qwen4PendingWrite?
+    ) -> (MLXArray, MLXArray, MLXArray) {
+        guard let pending else { return callAsFunction(hyperInput) }
+        if HyperConnectionFused.isEnabled, hyperInput.ndim == 3,
+            hyperInput.dim(0) * hyperInput.dim(1) <= HyperConnectionFused.maxRows,
+            let w = hcKernelWeights(hyperInput.dtype),
+            let r = HyperConnectionFused.forward(w, hyperInput, write: (pending.branch, pending.gate))
+        {
+            return (r.0, r.1, r.2 ?? hyperInput[0..., 0..., 0 ..< 1] * 0)
+        }
+        let written = Qwen4ExpDecoderLayer.write(hyperInput, pending.branch, pending.gate)
+        let (mixed, _, inject) = callAsFunction(written)
+        return (mixed, written, inject)
     }
 
     func callAsFunction(_ hyperInput: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
@@ -2086,6 +2112,21 @@ public final class Qwen4ExpDecoderLayer: Module {
             cache: cache, positionIds: positionIds, attentionInputSink: nil)
     }
 
+    /// `NOVAMLX_QWEN4_HC_WRITE=1` keeps each layer's tail residual write pending
+    /// and applies it inside the next hyper-connection norm (oMLX
+    /// `hc_fused.write_enabled()`). Off by default: the kernel is ported and
+    /// bit-exact (`Qwen4HCDeferredWriteTests`), but threading the pending write
+    /// through the layer loop changes when PLE sees the residual, so it needs the
+    /// real-checkpoint output comparison before it can be the default.
+    nonisolated(unsafe) public static var deferredWriteEnabled =
+        ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_HC_WRITE"] == "1"
+
+    /// `hyper + branch * gate` on every stream (mlx-lm `_hc_write`).
+    public static func write(_ hyper: MLXArray, _ branch: MLXArray, _ gate: MLXArray) -> MLXArray {
+        hyper + (branch.expandedDimensions(axis: -2) * gate.expandedDimensions(axis: -1))
+            .reshaped(hyper.shape)
+    }
+
     /// `attentionInputSink` receives this layer's mixed attention input `[B, L, D]`
     /// (after PLE). DFlash2 drafters for Qwen4 MoE are trained on that feature of
     /// layer `id + 1` for a capture id `id` (oMLX `qwen4_exp/language.py`).
@@ -2096,13 +2137,20 @@ public final class Qwen4ExpDecoderLayer: Module {
         ssmMask: MLXArray?,
         cache: KVCache?,
         positionIds: MLXArray?,
-        attentionInputSink: ((MLXArray) -> Void)?
-    ) -> MLXArray {
+        attentionInputSink: ((MLXArray) -> Void)?,
+        write pending: Qwen4PendingWrite? = nil,
+        deferWrite: Bool = false
+    ) -> (MLXArray, Qwen4PendingWrite?) {
         var h = hiddenStates
+        var pending = pending
         if let ple {
+            if let p = pending {  // the PLE block reads the full residual
+                h = Self.write(h, p.branch, p.gate)
+                pending = nil
+            }
             h = h + ple(h, inputIds: inputIds, cache: cache as? ArraysCache, mask: ssmMask)
         }
-        let (mixedAttn, hyperAttn, injectAttn) = attnHyper(h)
+        let (mixedAttn, hyperAttn, injectAttn) = attnHyper(h, write: pending)
         attentionInputSink?(mixedAttn)
         let branchAttn: MLXArray
         if isLinear {
@@ -2111,12 +2159,30 @@ public final class Qwen4ExpDecoderLayer: Module {
             branchAttn = selfAttn!(
                 mixedAttn, mask: attentionMask, cache: cache, positionIds: positionIds)
         }
-        h = Self.inject(hyperAttn, branchAttn, injectAttn, hc: attnHyper.hcCount)
-
-        let (mixedMlp, hyperMlp, injectMlp) = mlpHyper(h)
+        // The attention write is consumed by the mlp mixer's norm; only this
+        // layer's own tail write can still be pending when it returns.
+        let (mixedMlp, hyperMlp, injectMlp) = mlpHyper(
+            hyperAttn, write: Qwen4PendingWrite(branch: branchAttn, gate: injectAttn))
         let branchMlp = mlp(mixedMlp)
-        return Self.inject(hyperMlp, branchMlp, injectMlp, hc: mlpHyper.hcCount)
+        if deferWrite { return (hyperMlp, Qwen4PendingWrite(branch: branchMlp, gate: injectMlp)) }
+        return (Self.write(hyperMlp, branchMlp, injectMlp), nil)
     }
+
+    func forward(
+        _ hiddenStates: MLXArray,
+        inputIds: MLXArray,
+        attentionMask: MLXFast.ScaledDotProductAttentionMaskMode,
+        ssmMask: MLXArray?,
+        cache: KVCache?,
+        positionIds: MLXArray?,
+        attentionInputSink: ((MLXArray) -> Void)?
+    ) -> MLXArray {
+        forward(
+            hiddenStates, inputIds: inputIds, attentionMask: attentionMask, ssmMask: ssmMask,
+            cache: cache, positionIds: positionIds, attentionInputSink: attentionInputSink,
+            write: nil, deferWrite: false).0
+    }
+
 
     /// hyper + x on every hyper-connection stream, scaled per stream (mlx-lm `_inject`).
     private static func inject(_ hyper: MLXArray, _ x: MLXArray, _ weights: MLXArray, hc: Int)
@@ -2179,19 +2245,27 @@ public final class Qwen4ExpTextModelInner: Module {
         let faMask = createAttentionMask(h: hidden, cache: cacheArray?[faIdx])
         let ssmMask = (cacheArray?[ssmIdx] as? ArraysCache)?.makeMask(N: hidden.dim(1))
 
+        let deferWrite = Qwen4ExpDecoderLayer.deferredWriteEnabled
+        var pending: Qwen4PendingWrite?
         for (i, layer) in layers.enumerated() {
             let attnMask: MLXFast.ScaledDotProductAttentionMaskMode =
                 layer.isLinear ? .none : faMask
-            hidden = layer(
+            let step = layer.forward(
                 hidden,
                 inputIds: tokens,
                 attentionMask: attnMask,
                 ssmMask: layer.isLinear ? ssmMask : nil,
                 cache: cacheArray?[i],
-                positionIds: positionIds
+                positionIds: positionIds,
+                attentionInputSink: nil,
+                write: pending,
+                deferWrite: deferWrite
             )
+            hidden = step.0
+            pending = step.1
             Qwen4ExpEagerDispatch.maybeDispatch(hidden, layer: i)
         }
+        if let p = pending { hidden = Qwen4ExpDecoderLayer.write(hidden, p.branch, p.gate) }
         return hidden
     }
 
@@ -2215,17 +2289,23 @@ public final class Qwen4ExpTextModelInner: Module {
         let ssmMask = (cacheArray?[ssmIdx] as? ArraysCache)?.makeMask(N: hidden.dim(1))
         var captured: [Int: MLXArray] = [:]
         let wanted = Set(tapLayerIds)
+        let deferWrite = Qwen4ExpDecoderLayer.deferredWriteEnabled
+        var pending: Qwen4PendingWrite?
         for (i, layer) in layers.enumerated() {
             let attnMask: MLXFast.ScaledDotProductAttentionMaskMode =
                 layer.isLinear ? .none : faMask
             let sink: ((MLXArray) -> Void)? =
                 wanted.contains(i - 1) ? { captured[i - 1] = $0 } : nil
-            hidden = layer.forward(
+            let step = layer.forward(
                 hidden, inputIds: tokens, attentionMask: attnMask,
                 ssmMask: layer.isLinear ? ssmMask : nil,
-                cache: cacheArray?[i], positionIds: nil, attentionInputSink: sink)
+                cache: cacheArray?[i], positionIds: nil, attentionInputSink: sink,
+                write: pending, deferWrite: deferWrite)
+            hidden = step.0
+            pending = step.1
             Qwen4ExpEagerDispatch.maybeDispatch(hidden, layer: i)
         }
+        if let p = pending { hidden = Qwen4ExpDecoderLayer.write(hidden, p.branch, p.gate) }
         let mixed = mixer.mixOnly(hidden)
         if wanted.contains(layers.count - 1) {
             captured[layers.count - 1] = mixed
