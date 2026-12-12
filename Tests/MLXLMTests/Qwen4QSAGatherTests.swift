@@ -35,12 +35,25 @@ func testQwen4GatheredDecodeMatchesDenseMaskedAttention() throws {
     }
     #expect(cache.offset == 120)
 
-    // One query row, the same cache state, the two paths.
+    // One query row from two independently replayed caches (`copy()` shares the
+    // preallocated buffers; see the window test).
+    func replayDecode() -> QSAKVCache {
+        let c = QSAKVCache()
+        MLXRandom.seed(20_261_212)
+        for n in [40, 40, 40] {
+            let x = MLXRandom.normal([1, n, cfg.hiddenSize]).asType(.bfloat16)
+            _ = attn(
+                x, mask: .array(createCausalMask(n: n, offset: c.offset)), cache: c,
+                positionIds: nil)
+        }
+        return c
+    }
+    MLXRandom.seed(7)
     let probe = MLXRandom.normal([1, 1, cfg.hiddenSize]).asType(.bfloat16)
-    guard let before = cache.copy() as? QSAKVCache else { Issue.record("no cache copy"); return }
+    let before = replayDecode()
     Qwen4ExpAttention.qsaGatherEnabled = false
     let dense = attn(probe, mask: .causal, cache: before, positionIds: nil)
-    let gathered = attn(probe, mask: .causal, cache: cache, positionIds: nil)
+    let gathered = attn(probe, mask: .causal, cache: replayDecode(), positionIds: nil)
     eval(dense, gathered)
 
     let diff = abs(dense.asType(.float32) - gathered.asType(.float32))
@@ -75,20 +88,32 @@ func testQwen4GatheredWindowMatchesDenseMaskedWindow() throws {
     let saved = Qwen4ExpAttention.qsaGatherEnabled
     defer { Qwen4ExpAttention.qsaGatherEnabled = saved }
 
-    let cache = QSAKVCache()
-    for n in [40, 40, 40] {
-        let x = MLXRandom.normal([1, n, small.hiddenSize]).asType(.bfloat16)
-        _ = attn(x, mask: .array(createCausalMask(n: n, offset: cache.offset)), cache: cache,
-            positionIds: nil)
+    // `QSAKVCache.copy()` is not an independent cache here: it views the same
+    // preallocated buffers, and `update` writes in place while there is capacity,
+    // so a second call through a "copy" sees the first call's rows (measured:
+    // the gathered call started at offset 126 instead of 120). Replaying the same
+    // seeded prefill into two fresh caches is the only way to get identical
+    // starting states, which is what every earlier 0.0 reading of this test
+    // silently lacked.
+    func replay() -> QSAKVCache {
+        let c = QSAKVCache()
+        MLXRandom.seed(20_261_212)
+        for n in [40, 40, 40] {
+            let x = MLXRandom.normal([1, n, small.hiddenSize]).asType(.bfloat16)
+            _ = attn(
+                x, mask: .array(createCausalMask(n: n, offset: c.offset)), cache: c,
+                positionIds: nil)
+        }
+        return c
     }
+    MLXRandom.seed(99)
     let window = MLXRandom.normal([1, 6, small.hiddenSize]).asType(.bfloat16)
+    let denseCache = replay()
     Qwen4ExpAttention.qsaGatherEnabled = false
-    guard let denseCache = cache.copy() as? QSAKVCache,
-        let gatheredCache = cache.copy() as? QSAKVCache
-    else { Issue.record("no cache copy"); return }
     let dense = attn(
         window, mask: .array(createCausalMask(n: 6, offset: denseCache.offset)),
         cache: denseCache, positionIds: nil)
+    let gatheredCache = replay()
     Qwen4ExpAttention.qsaGatherEnabled = true
     let gathered = attn(
         window, mask: .array(createCausalMask(n: 6, offset: gatheredCache.offset)),
@@ -96,9 +121,9 @@ func testQwen4GatheredWindowMatchesDenseMaskedWindow() throws {
     eval(dense, gathered)
     let diff = abs(dense.asType(.float32) - gathered.asType(.float32)).max().item(Float.self)
     let magnitude = abs(dense.asType(.float32)).max().item(Float.self)
-    print("Q4-QSA-WINDOW maxDiff=\(diff) absMax=\(magnitude)")
-    // Same mask, different reduction order: the gathered window has the fixed
-    // selection width, so invalid slots are masked rather than absent.
-    // Five consecutive runs measured 0.0.
+    print("Q4-QSA-WINDOW maxDiff=\(diff) absMax=\(magnitude) offsets=\(denseCache.offset)/\(gatheredCache.offset)")
+    // With genuinely independent caches the gathered window reproduces the
+    // masked dense path bit for bit. The ~0.2 readings came from the shared-buffer
+    // copies described above, not from the kernel.
     #expect(diff == 0)
 }

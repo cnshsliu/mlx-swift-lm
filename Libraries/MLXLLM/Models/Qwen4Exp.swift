@@ -1083,15 +1083,13 @@ final class Qwen4ExpAttention: Module {
     nonisolated(unsafe) static var qsaGatherEnabled =
         ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_QSA_GATHER"] != "0"
 
-    /// BROKEN, kept off: the window gather selects exactly the rows the mask
-    /// allows (`Qwen4QSAGatherTests` measures setEqual=true) but its attention
-    /// math does not reproduce the masked SDPA result - on random weights the
-    /// output differs by ~0.18 against a magnitude of ~0.12, i.e. wrong, not
-    /// rounding. `NOVAMLX_QWEN4_QSA_GATHER_WINDOW=1` enables it for whoever fixes
-    /// it; nothing on the default path uses it. The single-row gather is
-    /// bit-identical and stays on.
+    /// On by default, as in oMLX: with two genuinely independent caches the
+    /// gathered window equals the masked dense path bit for bit
+    /// (`Qwen4QSAGatherTests.testQwen4GatheredWindowMatchesDenseMaskedWindow`,
+    /// maxDiff 0.0 at 6 rows), and the gather width is the token budget rather
+    /// than the cache length. `NOVAMLX_QWEN4_QSA_GATHER_WINDOW=0` falls back.
     nonisolated(unsafe) static var qsaGatherWindowEnabled =
-        ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_QSA_GATHER_WINDOW"] == "1"
+        ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_QSA_GATHER_WINDOW"] != "0"
 
     let attentionHeads: Int
     let kvHeads: Int
