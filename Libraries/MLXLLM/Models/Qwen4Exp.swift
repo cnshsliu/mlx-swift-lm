@@ -1049,6 +1049,7 @@ final class Qwen4ExpQSAIndexer: Module {
         let causal = tokenIndices.reshaped([1, 1, keyLen]) .< queryEnds.reshaped([1, S, 1])
         let useSparse = completeCounts .> blockTopk
         selectedTokens = MLX.where(useSparse.reshaped([1, S, 1]), selectedTokens .|| tail, causal)
+        let pastBudget = (cache?.offset ?? 0) + S > tokenBudget
         // oMLX `batched_causal_block_selection`: every row gets its own
         // chronological token list plus the validity of each slot (a row early in
         // the window owns fewer complete blocks). For one row this is the list the
@@ -1070,6 +1071,15 @@ final class Qwen4ExpQSAIndexer: Module {
             ], axis: -1)
         // `0` alone would promote the result to float32, and `take` rejects
         // non-integral indices.
+        // oMLX `_row_exact_gathered_verify_eligible`: the gather only pays past
+        // the token budget. Below it the selection is "everything the row can
+        // see", so gathering materialises a [rows, budget, kvHeads, headDim]
+        // tensor to attend the same keys the dense mask already covers - measured
+        // on Qwen4-35B-A3B at a 900-token context (budget 2048), that turned the
+        // verify forward from 12.4 ms into 23.0 ms at 4 rows.
+        guard pastBudget else {
+            return QSASelection(mask: selectedTokens.expandedDimensions(axis: 1), gatheredTokens: nil)
+        }
         let flatRows = MLX.where(rowValid, rows, MLXArray(Int32(0)))
             .asType(.int32).reshaped([B * S, rows.dim(-1)])
         let flatValid = rowValid.reshaped([B * S, rows.dim(-1)])
