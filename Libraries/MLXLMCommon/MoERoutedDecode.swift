@@ -254,6 +254,42 @@ METAL_FUNC void swiglu_store(thread const float* result, device T* yp, uint simd
     const auto y = y_row;
 """#
 
+    /// oMLX `_GATE_UP_TOPK_HEAD`: gate+up with the router softmax + top-k
+    /// folded in. Block 0's first simdgroup selects; the rest never read `rhs`,
+    /// they read the logits through `omlx_router_topk::nth`.
+    static let gateUpTopkHead = #"""
+    const uint simd_gid = simdgroup_index_in_threadgroup;
+    const uint simd_lid = thread_index_in_simdgroup;
+    constexpr int ROWS = NSG * RPS;
+    const int window_row = int(threadgroup_position_in_grid.y) % M;
+    int b = int(threadgroup_position_in_grid.y) / M;
+    float result[2 * RPS];
+    const auto x_row = x + window_row * K;
+    const auto logits_row = logits + window_row * NE;
+    const auto indices_row = indices + window_row * TOPK;
+    const auto scores_row = scores + window_row * TOPK;
+    const auto y_row = y + window_row * YW;
+    {
+    const auto x = x_row;
+    const auto logits = logits_row;
+    const auto indices = indices_row;
+    const auto scores = scores_row;
+    const auto y = y_row;
+    if (b == 0 && simd_gid == 1) {
+      omlx_router_topk<T, NE>::template write<TOPK>(logits, simd_lid, indices, scores);
+      return;
+    }
+"""#
+
+    /// oMLX `_GATE_UP_TOPK_UNSHARED`: without a folded shared expert the first
+    /// block only selects.
+    static let gateUpTopkUnshared = #"""
+    if (b == 0) {
+      return;
+    }
+    b -= 1;
+"""#
+
     /// oMLX `_DOWN_WINDOW_HEAD`: Verify-window down/combine head.
     static let downWindowHead = #"""
     const uint3 tid = threadgroup_position_in_grid;
@@ -394,13 +430,14 @@ public enum MoERoutedDecode {
     nonisolated(unsafe) private static var kernels: [String: MLXFast.MLXFastKernel] = [:]
 
     private static func cached(
-        _ name: String, inputs: [String], source: String, header: () -> String
+        _ name: String, inputs: [String], source: String, header: () -> String,
+        outputs: [String] = ["y"]
     ) -> MLXFast.MLXFastKernel {
         lock.lock()
         defer { lock.unlock() }
         if let hit = kernels[name] { return hit }
         let built = MLXFast.metalKernel(
-            name: name, inputNames: inputs, outputNames: ["y"], source: source, header: header())
+            name: name, inputNames: inputs, outputNames: outputs, source: source, header: header())
         kernels[name] = built
         return built
     }
@@ -424,6 +461,32 @@ public enum MoERoutedDecode {
         return cached(name, inputs: gateUpInputs, source: source) {
             K.common + routed.header("rt") + shared.header("st") + gate.header("gt")
         }
+    }
+
+    /// oMLX `_gate_up_topk_kernel`: gate+up (plus the shared expert and its
+    /// gate) with the router softmax + top-k of `logits` folded in, so gate+up,
+    /// indices and scores come out of one launch.
+    static func gateUpTopkKernel(routed: Format, shared: Format, gate: Format)
+        -> MLXFast.MLXFastKernel
+    {
+        let K = MoERoutedDecodeKernels.self
+        let topkRouted = K.gateUpRouted.replacingOccurrences(
+            of: "size_t(rhs[slot])",
+            with: "size_t(omlx_router_topk<T, NE>::nth(logits, simd_lid, slot))")
+        let source = K.gateUpTopkHead + K.gateUpShared + topkRouted + "    }\n"
+        return cached(
+            "nova_qwen_moe_gate_up_topk_\(routed.name)_shared_\(shared.name)_gate_\(gate.name)",
+            // oMLX's `_gate_up_topk_kernel` has no `rhs`; the routing is read
+            // out of `logits` inside the launch. The order here matches what
+            // `run(_:x:logits:topK:)` passes.
+            inputs: ["x", "w", "scales", "biases", "logits",
+                     "sg_w", "sg_s", "sg_b", "su_w", "su_s", "su_b", "g_w", "g_s", "g_b"],
+            source: source,
+            header: {
+                K.common + "\n" + MoERouterFusedKernels.topkHeader + "\n" + routed.header("rt")
+                    + shared.header("st") + gate.header("gt")
+            },
+            outputs: ["y", "indices", "scores"])
     }
 
     /// oMLX `_down_kernel` (shared folded) and `_down_window_kernel`.
@@ -549,12 +612,31 @@ extension MoERoutedDecode {
     /// launches. Each row uses one-token arithmetic (oMLX's row-exact verify),
     /// so a verify row equals the decode step of that token bit for bit.
     /// Returns nil when the weights fall outside the kernels' layout.
-    public static func run(
-        _ w: Weights, x: MLXArray, inds: MLXArray, scores: MLXArray
-    ) -> MLXArray? {
+    /// The fused layout of one call: the formats, the operands and the geometry
+    /// both launches need. Nil outside what the kernels transcribe.
+    private struct Plan {
+        let w: Weights
+        let dtype: DType
+        let rows: Int
+        let topK: Int
+        let hidden: Int
+        let inter: Int
+        let width: Int
+        let gateUpFormats: (routed: Format, shared: Format, gate: Format)
+        let downFormats: (routed: Format, shared: Format)
+        let gateUpOperands: [MLXArray]
+        let downOperands: [MLXArray]
+        let gateUpTemplate: [(String, any KernelTemplateArg)]
+        let downTemplate: [(String, any KernelTemplateArg)]
+        let blocks: Int  // gate+up blocks per row
+        let perRow: Int  // gate+up output width per row
+        let window: Bool
+        let rps: Int
+    }
+
+    private static func plan(_ w: Weights, x: MLXArray, topK: Int) -> Plan? {
         let dtype = x.dtype
         let rows = x.dim(0)
-        let topK = inds.dim(-1)
         guard isEnabled, dtype == .bfloat16 || dtype == .float16, x.ndim == 2,
               rows >= 1, rows <= maxRows, topKs.contains(topK),
               let gub = w.gateUp.biases, let db = w.down.biases,
@@ -584,38 +666,106 @@ extension MoERoutedDecode {
         let gFmt = format(bits: w.expertGate.bits, group: w.expertGate.groupSize, k: hidden, n: 1, gathered: false)
         guard guFmt.fast else { return nil }
         let window = rows > 1
-        let gateUp = gateUpKernel(routed: guFmt, shared: sguFmt, gate: gFmt, window: window)
-        let down = downKernel(routed: dFmt, shared: sdFmt, window: window)
         var guTemplate: [(String, any KernelTemplateArg)] = [
             ("T", dtype), ("K", hidden), ("NI", inter), ("RPS", gateUpRows),
             ("NSG", gateUpSimdgroups), ("TOPK", topK), ("NS", width),
         ]
         if window { guTemplate.append(("M", rows)) }
-        let blocks = 1 + width / rowsPerBlock + topK * inter / rowsPerBlock
-        let perRow = topK * inter + width + 1
-        let rhs = inds.asType(.uint32)
-        let h = gateUp(
-            [x, w.gateUp.weight, w.gateUp.scales, gub, rhs,
-             w.sharedGate.weight, w.sharedGate.scales, sgb,
-             w.sharedUp.weight, w.sharedUp.scales, sub,
-             w.expertGate.weight, w.expertGate.scales, egb],
-            template: guTemplate,
-            grid: (32, gateUpSimdgroups * blocks * rows, 1),
-            threadGroup: (32, gateUpSimdgroups, 1),
-            outputShapes: [window ? [rows, perRow] : [perRow]], outputDTypes: [dtype])[0]
-        let rps = rows == 1 ? 2 : 4  // oMLX _down_rows
         var dTemplate: [(String, any KernelTemplateArg)] = [
             ("T", dtype), ("K", inter), ("N", hidden), ("TOPK", topK),
-            ("KS", width), ("NPART", topK + 1), ("RPS", rps),
+            ("KS", width), ("NPART", topK + 1), ("RPS", rows == 1 ? 2 : 4),
         ]
         if window { dTemplate.append(("M", rows)) }
-        let y = down(
-            [h, w.down.weight, w.down.scales, db, w.sharedDown.weight, w.sharedDown.scales, sdb,
-             rhs, scores.asType(dtype)],
-            template: dTemplate,
-            grid: (32, (topK + 1) * (hidden / rps) * rows, 1),
-            threadGroup: (32, topK + 1, 1),
-            outputShapes: [[rows, hidden]], outputDTypes: [dtype])[0]
-        return y
+        return Plan(
+            w: w, dtype: dtype, rows: rows, topK: topK, hidden: hidden, inter: inter, width: width,
+            gateUpFormats: (guFmt, sguFmt, gFmt), downFormats: (dFmt, sdFmt),
+            gateUpOperands: [
+                w.gateUp.weight, w.gateUp.scales, gub, w.sharedGate.weight, w.sharedGate.scales, sgb,
+                w.sharedUp.weight, w.sharedUp.scales, sub, w.expertGate.weight, w.expertGate.scales, egb,
+            ],
+            downOperands: [w.down.weight, w.down.scales, db, w.sharedDown.weight, w.sharedDown.scales, sdb],
+            gateUpTemplate: guTemplate, downTemplate: dTemplate,
+            blocks: 1 + width / rowsPerBlock + topK * inter / rowsPerBlock,
+            perRow: topK * inter + width + 1, window: window, rps: rows == 1 ? 2 : 4)
     }
+
+    /// Gate+up and the down/combine of one call from `plan`, given the routing
+    /// (`inds` [rows, top-k] and `scores` [rows, top-k]).
+    private static func compose(_ p: Plan, x: MLXArray, inds: MLXArray, scores: MLXArray)
+        -> MLXArray
+    {
+        let gateUp = gateUpKernel(
+            routed: p.gateUpFormats.routed, shared: p.gateUpFormats.shared,
+            gate: p.gateUpFormats.gate, window: p.window)
+        let down = downKernel(
+            routed: p.downFormats.routed, shared: p.downFormats.shared, window: p.window)
+        let rhs = inds.asType(.uint32)
+        let h = gateUp(
+            [x, p.gateUpOperands[0], p.gateUpOperands[1], p.gateUpOperands[2], rhs,
+             p.gateUpOperands[3], p.gateUpOperands[4], p.gateUpOperands[5],
+             p.gateUpOperands[6], p.gateUpOperands[7], p.gateUpOperands[8],
+             p.gateUpOperands[9], p.gateUpOperands[10], p.gateUpOperands[11]],
+            template: p.gateUpTemplate,
+            grid: (32, gateUpSimdgroups * p.blocks * p.rows, 1),
+            threadGroup: (32, gateUpSimdgroups, 1),
+            outputShapes: [p.window ? [p.rows, p.perRow] : [p.perRow]], outputDTypes: [p.dtype])[0]
+        return down(
+            [h, p.downOperands[0], p.downOperands[1], p.downOperands[2],
+             p.downOperands[3], p.downOperands[4], p.downOperands[5], rhs,
+             scores.asType(p.dtype)],
+            template: p.downTemplate,
+            grid: (32, (p.topK + 1) * (p.hidden / p.rps) * p.rows, 1),
+            threadGroup: (32, p.topK + 1, 1),
+            outputShapes: [[p.rows, p.hidden]], outputDTypes: [p.dtype])[0]
+    }
+
+    public static func run(
+        _ w: Weights, x: MLXArray, inds: MLXArray, scores: MLXArray
+    ) -> MLXArray? {
+        guard let p = plan(w, x: x, topK: inds.dim(-1)) else { return nil }
+        return compose(p, x: x, inds: inds, scores: scores)
+    }
+
+    /// oMLX `routed_window_logits` / `routed_decode_logits`: the routing of
+    /// `logits` ([rows, experts], 1...`topkFoldMaxRows` rows) is selected
+    /// inside the gate+up launch, so the block runs in two launches instead of
+    /// router + gate+up + down. Nil outside ``softmaxTopkEligible(logits:)``.
+    public static func run(_ w: Weights, x: MLXArray, logits: MLXArray, topK: Int) -> MLXArray? {
+        let ne = logits.dim(-1)
+        guard let p = plan(w, x: x, topK: topK), logits.dim(0) == p.rows,
+            logits.dtype == p.dtype, ne % 128 == 0, ne <= 4096,
+            p.rows <= topkFoldMaxRows
+        else { return nil }
+        let kernel = gateUpTopkKernel(
+            routed: p.gateUpFormats.routed, shared: p.gateUpFormats.shared,
+            gate: p.gateUpFormats.gate)
+        var template = p.gateUpTemplate
+        // `gateUpTemplate` already carries `M` for a window; oMLX's folded plan
+        // adds it once.
+        if !template.contains(where: { $0.0 == "M" }) { template.append(("M", p.rows)) }
+        template.append(("NE", ne))
+        template.append(("YW", p.perRow))
+        let out = kernel(
+            [x, p.gateUpOperands[0], p.gateUpOperands[1], p.gateUpOperands[2], logits,
+             p.gateUpOperands[3], p.gateUpOperands[4], p.gateUpOperands[5],
+             p.gateUpOperands[6], p.gateUpOperands[7], p.gateUpOperands[8],
+             p.gateUpOperands[9], p.gateUpOperands[10], p.gateUpOperands[11]],
+            template: template,
+            grid: (32, gateUpSimdgroups * p.blocks * p.rows, 1),
+            threadGroup: (32, gateUpSimdgroups, 1),
+            outputShapes: [[p.rows, p.perRow], [p.rows, p.topK], [p.rows, p.topK]],
+            outputDTypes: [p.dtype, .uint32, p.dtype])
+        let down = downKernel(
+            routed: p.downFormats.routed, shared: p.downFormats.shared, window: p.window)
+        return down(
+            [out[0], p.downOperands[0], p.downOperands[1], p.downOperands[2],
+             p.downOperands[3], p.downOperands[4], p.downOperands[5], out[1], out[2]],
+            template: p.downTemplate,
+            grid: (32, (p.topK + 1) * (p.hidden / p.rps) * p.rows, 1),
+            threadGroup: (32, p.topK + 1, 1),
+            outputShapes: [[p.rows, p.hidden]], outputDTypes: [p.dtype])[0]
+    }
+
+    /// oMLX `_TOPK_FOLD_MAX_ROWS`.
+    public static let topkFoldMaxRows = 3
 }

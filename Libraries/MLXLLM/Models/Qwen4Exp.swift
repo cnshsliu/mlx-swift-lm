@@ -1246,6 +1246,21 @@ final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
     }
 
     func composedCall(_ x: MLXArray) -> MLXArray {
+        let flat = x.reshaped(-1, x.dim(-1))
+        // oMLX `routed_window_logits` / `routed_decode_logits`: up to
+        // `_TOPK_FOLD_MAX_ROWS` rows, the router softmax + top-k runs inside the
+        // gate+up launch, so the block is gate+up+down in two launches instead
+        // of three. Same bits as the routed path (`Qwen4GateUpTopkTests`).
+        let rows = flat.dim(0)
+        if let fused = fusedWeights, rows <= MoERoutedDecode.topkFoldMaxRows,
+           Self.gateUpTopkEnabled, normTopkProb, MoERouterFused.isEnabled, type(of: gate) == Linear.self,
+           gate.bias == nil, gate.weight.dim(0) % 128 == 0, gate.weight.dim(0) <= 4096,
+           gate.weight.dtype == flat.dtype,
+           let y = MoERoutedDecode.run(
+               fused, x: flat, logits: gate(flat), topK: topK)
+        {
+            return y.reshaped(x.shape)
+        }
         let (inds, scores) = route(x)
         // Decode and short verify windows (≤ 16 rows): two fused launches, one-token
         // arithmetic per row, so a verified row equals that token's decode step.
@@ -1262,6 +1277,10 @@ final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
         sharedY = sigmoid(sharedExpertGate(x)) * sharedY
         return combined + sharedY
     }
+
+    /// `NOVAMLX_QWEN4_GATE_UP_TOPK=0` routes first and skips the folded launch.
+    nonisolated(unsafe) static var gateUpTopkEnabled =
+        ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_GATE_UP_TOPK"] != "0"
 
     /// Expert indices and top-k scores. Short bf16/fp16 rows with a plain
     /// bias-free gate take the fused router (MoERouterFused, oMLX
