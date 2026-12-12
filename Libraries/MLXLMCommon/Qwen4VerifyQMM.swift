@@ -26,8 +26,15 @@ import MLX
 import MLXNN
 
 public enum Qwen4VerifyQMM {
+    /// Off by default, like `Qwen4AttnFused`: the kernels are ported and match
+    /// stock `quantizedMatmul` within the bf16 tail-ULP class oMLX documents, but
+    /// routing the verify lm_head through them did not pay on this M4 Max
+    /// (rows 4/6/8 at 12.47 / 15.46 / 17.59 ms vs 12.48-12.62 / 15.17-15.23 /
+    /// 17.08-17.39 ms without), and the first call pays a ~40 ms graph build for
+    /// the extra kernels. oMLX tuned these on M3/M5 Ultra and M5 Max shapes.
+    /// `NOVAMLX_QWEN4_VERIFY_QMM=1` turns them on.
     nonisolated(unsafe) public static var isEnabled =
-        ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_VERIFY_QMM"] != "0"
+        ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_VERIFY_QMM"] == "1"
 
     /// oMLX `_MIN_SG8_ROUTE_N`, `_SG8_MIN_ROWS`, `_SUM_GROUP`.
     static let minSG8RouteN = 1024

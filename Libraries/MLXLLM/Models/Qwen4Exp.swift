@@ -2509,6 +2509,19 @@ extension Qwen4ExpTextModel {
     public var dflashEmbedding: Embedding { model.embedTokens }
 
     public func dflashLmHead(_ hidden: MLXArray) -> MLXArray {
+        let rows = hidden.dim(1)
+        // oMLX's `msg` verify kernel targets exactly this shape (N >= 100000,
+        // M = 3..6): one threadgroup of 8 barrier-free simdgroups instead of
+        // stock qmm's per-row penalty.
+        if let head = lmHead as? QuantizedLinear, head.bias == nil, head.biases != nil,
+            head.mode == .affine, rows >= 3, rows <= 6,
+            let y = Qwen4VerifyQMM.qmm(
+                hidden.reshaped([rows, hidden.dim(-1)]), weight: head.weight,
+                scales: head.scales, biases: head.biases, bits: head.bits,
+                groupSize: head.groupSize)
+        {
+            return y.reshaped([hidden.dim(0), rows, head.weight.dim(0)])
+        }
         if let lmHead {
             return lmHead(hidden)
         }
