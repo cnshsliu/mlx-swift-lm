@@ -138,3 +138,43 @@ func testQwen4VerifyQMMMmaMatchesStockQuantizedMatmul() throws {
         }
     }
 }
+
+/// oMLX `vk_group_sg8`: several projections of one input in a single launch must
+/// equal each projection called on its own.
+@Test(.serialized)
+func testQwen4VerifyQMMGroupMatchesSeparateProjections() throws {
+    Qwen4KernelTestGate.enter()
+    defer { Qwen4KernelTestGate.leave() }
+    let saved = Qwen4VerifyQMM.isEnabled
+    Qwen4VerifyQMM.isEnabled = true
+    defer { Qwen4VerifyQMM.isEnabled = saved }
+    // The Qwen4-35B-A3B attention prologue geometry (hidden 2048; q 16*256*2, k/v
+    // 2*256, index (4+1)*128), which is the tuple NovaMLX actually launches.
+    let k = 2048  // K % (NSG * 64) == 0
+    let sizes = [8192, 512, 512, 640]
+    let linears = sizes.map { size -> QuantizedLinear in
+        let q = quantized(MLXRandom.normal([size, k]).asType(.bfloat16), groupSize: 64, bits: 4)
+        return QuantizedLinear(
+            weight: q.wq, scales: q.scales, biases: q.biases, groupSize: 64, bits: 4)
+    }
+    for rows in [4, 6, 8] {
+        let x = (MLXRandom.normal([rows, k]) * 0.25).asType(.bfloat16)
+        guard let grouped = Qwen4VerifyQMM.sg8Group(linears, x) else {
+            Issue.record("rows=\(rows): the group launch declined")
+            continue
+        }
+        var allEqual = true
+        for (index, linear) in linears.enumerated() {
+            let want = quantizedMatmul(
+                x, linear.weight, scales: linear.scales, biases: linear.biases, transpose: true,
+                groupSize: 64, bits: 4)
+            eval(grouped[index], want)
+            let diff = abs(grouped[index].asType(.float32) - want.asType(.float32))
+                .max().item(Float.self)
+            let magnitude = abs(want.asType(.float32)).max().item(Float.self)
+            print("Q4-VK-GROUP rows=\(rows) proj=\(index) maxDiff=\(diff) absMax=\(magnitude)")
+            if diff > magnitude * 0.02 { allEqual = false }
+        }
+        #expect(allEqual)
+    }
+}

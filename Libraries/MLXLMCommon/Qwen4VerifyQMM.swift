@@ -293,4 +293,88 @@ public enum Qwen4VerifyQMM {
         kernels[name] = built
         return built
     }
+
+    // MARK: - vk_group_sg8 (one launch for every projection of an input)
+
+    /// oMLX `_SG8_GROUP_NSG`.
+    static let sg8GroupNSG = 8
+    /// oMLX `sg8_group_eligible`, without the armed-verifier precondition (this
+    /// is called explicitly, not from a patched `nn.QuantizedLinear`).
+    public static func sg8GroupEligible(_ linears: [QuantizedLinear], rows: Int, k: Int) -> Bool {
+        guard linears.count > 1, rows >= 4, rows <= sg8MaxRows, k % (sg8GroupNSG * 64) == 0,
+            let first = linears.first
+        else { return false }
+        guard linears.allSatisfy({
+            $0.bits == 4 || $0.bits == 5
+        }) else { return false }
+        for linear in linears {
+            guard linear.mode == .affine, linear.bias == nil, linear.biases != nil,
+                linear.groupSize == first.groupSize,
+                linear.weight.dim(1) * 32 / linear.bits == k,
+                linear.weight.dim(0) % 8 == 0,
+                linear.scales.dtype == first.scales.dtype,
+                linear.biases!.dtype == first.biases!.dtype
+            else { return false }
+        }
+        return [32, 64, 128].contains(first.groupSize)
+            && linears.map { $0.weight.dim(0) }.max()! >= minMmaRouteN
+    }
+
+    /// oMLX `vk_group_sg8`: every projection of `x` `[rows, K]` in one launch.
+    /// Nil when the tuple has no captured kernel or the layout declines.
+    public static func sg8Group(
+        _ linears: [QuantizedLinear], _ x: MLXArray
+    ) -> [MLXArray]? {
+        guard isEnabled, x.ndim == 2, let first = linears.first,
+            x.dtype == .bfloat16 || x.dtype == .float16,
+            sg8GroupEligible(linears, rows: x.dim(0), k: x.dim(1))
+        else { return nil }
+        let ns = linears.map { $0.weight.dim(0) }
+        let bits = linears.map { $0.bits }
+        let half = x.dtype == .float16
+        guard let entry = Qwen4VerifyQMMGroupKernels.all.first(where: {
+            $0.ns == ns && $0.bits == bits && $0.half == half
+        }) else { return nil }
+        let rows = x.dim(0)
+        let k = x.dim(1)
+        let name = "omlx_vk_sg8_group_"
+            + zip(ns, bits).map { "\($0.0)q\($0.1)" }.joined(separator: "_")
+            + (half ? "_fp16" : "")
+        let kernel = groupedKernel(name, entry: entry, outputs: linears.count)
+        var inputs: [MLXArray] = [x.contiguous()]
+        for linear in linears {
+            inputs.append(linear.weight)
+            inputs.append(linear.scales)
+            inputs.append(linear.biases ?? linear.scales)
+        }
+        let out = kernel(
+            inputs,
+            template: [
+                ("T", x.dtype), ("K", k), ("M", rows), ("GS", first.groupSize),
+                ("NSG", sg8GroupNSG),
+            ],
+            grid: (32 * sg8GroupNSG, ns.reduce(0, +) / 8, 1),
+            threadGroup: (32 * sg8GroupNSG, 1, 1),
+            outputShapes: ns.map { [rows, $0] },
+            outputDTypes: Array(repeating: x.dtype, count: ns.count))
+        return out
+    }
+
+    private static func groupedKernel(
+        _ name: String, entry: Qwen4VerifyQMMGroupKernels.Entry, outputs: Int
+    ) -> MLXFast.MLXFastKernel {
+        lock.lock()
+        defer { lock.unlock() }
+        if let hit = kernels[name] { return hit }
+        var inputNames = ["x"]
+        var outputNames: [String] = []
+        for i in 0 ..< outputs {
+            inputNames += ["w\(i)", "s\(i)", "b\(i)"]
+            outputNames.append("y\(i)")
+        }
+        let built = MLXFast.metalKernel(
+            name: name, inputNames: inputNames, outputNames: outputNames, source: entry.source)
+        kernels[name] = built
+        return built
+    }
 }
