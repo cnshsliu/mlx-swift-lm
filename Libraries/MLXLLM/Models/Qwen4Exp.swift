@@ -1012,10 +1012,30 @@ final class Qwen4ExpQSAIndexer: Module {
 
         let kth = max(0, scores.dim(-1) - blockTopk)
         let selected = MLX.argPartition(scores, kth: kth, axis: -1)[.ellipsis, kth...]
-        let kthScores = takeAlong(
-            scores, selected[0..., 0..., 0 ..< 1], axis: -1)
-        var selectedTokens = scores .>= kthScores
-        selectedTokens = MLX.repeated(selectedTokens, count: compressRatio, axis: -1)
+        // oMLX's indexer keeps exactly `block_topk` blocks (language.py:1870,
+        // `mx.argpartition(scores, kth=-block_topk)[..., -block_topk:]`), not
+        // every block tied at the k-th score. Building the mask from the same
+        // set is what makes the gathered window (`gatheredRows` below) equal the
+        // masked dense path; the previous `scores .>= kthScores` kept ties, so
+        // the two sets differed whenever scores tied.
+        let selectedCount = selected.dim(-1)
+        let rowsFlat = broadcast(
+            MLXArray(Array(0 ..< (B * S))).reshaped([B, S, 1]), to: [B, S, selectedCount])
+        // Only blocks the row has completed; argPartition's top-k can reach past
+        // the causal end when scores tie at the minimum.
+        let slot = (rowsFlat * maxCompleteBlocks
+            + MLX.where(selected .< completeCounts.reshaped([B, S, 1]), selected, maxCompleteBlocks))
+            .flattened()
+        // Out-of-range slots land on a trailing dummy element, so they cannot
+        // clobber a real hit at index 0.
+        let total = B * S * maxCompleteBlocks
+        let inRange = (slot .< total) .&& (slot .>= 0)
+        let clamped = MLX.where(inRange, slot, total)
+        var blockHits = MLXArray.zeros([total + 1], dtype: .bool)
+        blockHits[clamped] = inRange
+        blockHits = blockHits[0 ..< total]
+        var selectedTokens = MLX.repeated(
+            blockHits.reshaped([B, S, maxCompleteBlocks]), count: compressRatio, axis: -1)
         if completeKeyLen < keyLen {
             let pad = MLXArray.zeros([B, S, keyLen - completeKeyLen], dtype: selectedTokens.dtype)
             selectedTokens = concatenated([selectedTokens, pad], axis: -1)
@@ -1077,11 +1097,10 @@ final class Qwen4ExpAttention: Module {
         ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_QSA_GATHER"] != "0"
 
     /// The verify-window gather (oMLX `contiguous_causal_gathered_qsa`) is
-    /// opt-in: `Qwen4QSAGatherTests.testQwen4GatheredWindowMatchesDenseMaskedWindow`
-    /// measures a difference larger than rounding against the dense masked path
-    /// on random weights (maxDiff 0.014..0.043 at absMax 0.12..0.14), so the
-    /// per-row selection built here is not yet the mask the indexer applies. The
-    /// single-row gather is bit-identical and stays on.
+    /// opt-in until the real-checkpoint comparison of the new "exactly k blocks"
+    /// mask against the mlx-lm reference output is done; once that matches it
+    /// becomes the default with `NOVAMLX_QWEN4_QSA_GATHER_WINDOW=0` as the kill
+    /// switch. The single-row gather is bit-identical and already on.
     nonisolated(unsafe) static var qsaGatherWindowEnabled =
         ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_QSA_GATHER_WINDOW"] == "1"
 

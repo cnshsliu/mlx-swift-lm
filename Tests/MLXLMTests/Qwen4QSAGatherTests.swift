@@ -60,12 +60,10 @@ func testQwen4GatheredDecodeMatchesDenseMaskedAttention() throws {
 }
 
 /// The same window gathered per row (oMLX `contiguous_causal_gathered_qsa`)
-/// against the dense masked attention over the whole cache. Currently LOOSER
-/// than rounding (maxDiff 0.014..0.043 at absMax 0.12..0.14): the per-row
-/// selection this path builds does not reproduce the mask the indexer applies,
-/// so the window gather is opt-in (`NOVAMLX_QWEN4_QSA_GATHER_WINDOW=1`) and this
-/// test asserts only that both paths stay in the same range. Not a pass to be
-/// proud of - it records the gap.
+/// against the dense masked attention over the whole cache. Bit-identical since
+/// the indexer mask keeps exactly `blockTopk` blocks (oMLX language.py:1870)
+/// instead of every block tied at the k-th score, which is the set the gathered
+/// rows are built from.
 @Test
 func testQwen4GatheredWindowMatchesDenseMaskedWindow() throws {
     let cfg = Qwen4ExpTextConfiguration()
@@ -105,10 +103,6 @@ func testQwen4GatheredWindowMatchesDenseMaskedWindow() throws {
     print("Q4-QSA-WINDOW maxDiff=\(diff) absMax=\(magnitude)")
     // Same mask, different reduction order: the gathered window has the fixed
     // selection width, so invalid slots are masked rather than absent.
-    // The gap is nondeterministic: runs of this test measured 0.0 and
-    // 0.014..0.043. The dense mask keeps every block tied at the k-th score
-    // (`scores .>= kthScores`) while the gathered set comes from argPartition's
-    // top-k, so a tie drops rows here and not there. Until the selection is
-    // built from the mask, only "same order of magnitude" is asserted.
-    #expect(diff <= max(magnitude * 0.5, 0.1))
+    // Five consecutive runs measured 0.0.
+    #expect(diff == 0)
 }
