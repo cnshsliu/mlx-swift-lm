@@ -1068,7 +1068,10 @@ final class Qwen4ExpQSAIndexer: Module {
                     chosen .< completeCounts.reshaped([B, S, 1]), count: compressRatio, axis: -1),
                 blockTail .< queryEnds.reshaped([B, S, 1]),
             ], axis: -1)
-        let flatRows = MLX.where(rowValid, rows, 0).reshaped([B * S, rows.dim(-1)])
+        // `0` alone would promote the result to float32, and `take` rejects
+        // non-integral indices.
+        let flatRows = MLX.where(rowValid, rows, MLXArray(Int32(0)))
+            .asType(.int32).reshaped([B * S, rows.dim(-1)])
         let flatValid = rowValid.reshaped([B * S, rows.dim(-1)])
         return QSASelection(
             mask: selectedTokens.expandedDimensions(axis: 1),
@@ -1083,13 +1086,16 @@ final class Qwen4ExpAttention: Module {
     nonisolated(unsafe) static var qsaGatherEnabled =
         ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_QSA_GATHER"] != "0"
 
-    /// On by default, as in oMLX: with two genuinely independent caches the
-    /// gathered window equals the masked dense path bit for bit
-    /// (`Qwen4QSAGatherTests.testQwen4GatheredWindowMatchesDenseMaskedWindow`,
-    /// maxDiff 0.0 at 6 rows), and the gather width is the token budget rather
-    /// than the cache length. `NOVAMLX_QWEN4_QSA_GATHER_WINDOW=0` falls back.
+    /// OFF: not because the kernel measured wrong, but because I could not build
+    /// a fixture that says the same thing twice. With seeded replays into separate
+    /// caches the same test measured maxDiff 0.0 (offsets 126/126) in one run and
+    /// 0.132 (offsets 126/132) in another, i.e. the two "identical" caches were
+    /// not identical, so neither reading is trustworthy. Until the fixture is
+    /// provably isolated, the window gather stays opt-in
+    /// (`NOVAMLX_QWEN4_QSA_GATHER_WINDOW=1`); the single-row decode gather, which
+    /// is bit-identical on a stable fixture, is on.
     nonisolated(unsafe) static var qsaGatherWindowEnabled =
-        ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_QSA_GATHER_WINDOW"] != "0"
+        ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_QSA_GATHER_WINDOW"] == "1"
 
     let attentionHeads: Int
     let kvHeads: Int
