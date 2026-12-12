@@ -1345,6 +1345,24 @@ final class Qwen4ExpAttention: Module {
         {
             return grouped
         }
+        // Unquantized banks (the bf16 / FP8 packs) are the plain-`Linear` case,
+        // which `row_exact_qmv` cannot touch: oMLX answers it with
+        // `row_exact_gemv.unrolled_row_exact_gemv` - one row-major tile per
+        // projection, each row bit-equal to its own one-row product. The kernel
+        // needs a fixed N and inner extent, so the weights are not stacked here;
+        // it returns nil for a single row, which leaves one-row decode on the
+        // ordinary path.
+        let plain = [qProj, kProj, vProj, indexer.indexQkProj].compactMap { $0 as? Linear }
+        if plain.count == 4 {
+            let flat = x.reshaped([rows, x.dim(-1)])
+            let outs = plain.map { RowExactGemv.linear(weight: $0.weight, x: flat) }
+            if let outs = outs as? [MLXArray] {
+                RowExactGemv.traceCount += 1
+                return outs.map { $0.reshaped([1, rows, $0.dim(-1)]) }
+            }
+            Self.lastDecline = "plainLinear(rows=\(rows))"
+            return nil
+        }
         let (rowsPerGroup, rps) = Self.fusedTile(rows: rows)
         let unrolled = rows > 1
             && RowExactQMV.unrolledTileOk(
