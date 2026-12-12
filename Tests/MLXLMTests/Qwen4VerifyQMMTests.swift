@@ -1,0 +1,60 @@
+import Foundation
+import MLX
+import MLXLMCommon
+import MLXNN
+import Testing
+
+@testable import MLXLMCommon
+
+/// oMLX's `sg8` verify kernels against stock `quantizedMatmul`. oMLX documents
+/// that the lane-strided fp32 accumulation differs from qmm at bf16 tail-ULP
+/// level, so the assertion is a tolerance and the numbers are printed.
+@Test
+func testQwen4VerifyQMMsg8MatchesStockQuantizedMatmul() throws {
+    let k = 1024
+    let n = 2048
+    for bits in [4, 6] {
+        let gateW = MLXRandom.normal([n, k]).asType(.bfloat16)
+        let upW = MLXRandom.normal([n, k]).asType(.bfloat16)
+        let gq = quantized(gateW, groupSize: 64, bits: bits)
+        let uq = quantized(upW, groupSize: 64, bits: bits)
+        let gate = QuantizedLinear(
+            weight: gq.wq, scales: gq.scales, biases: gq.biases, groupSize: 64, bits: bits)
+        let up = QuantizedLinear(
+            weight: uq.wq, scales: uq.scales, biases: uq.biases, groupSize: 64, bits: bits)
+        for m in [3, 4, 6, 7, 8] {
+            let x = (MLXRandom.normal([m, k]) * 0.5).asType(.bfloat16)
+            let want = quantizedMatmul(
+                x, gate.weight, scales: gate.scales, biases: gate.biases, transpose: true,
+                groupSize: 64, bits: bits)
+            guard let got = Qwen4VerifyQMM.qmm(
+                x, weight: gate.weight, scales: gate.scales, biases: gate.biases,
+                groupSize: 64, bits: bits)
+            else {
+                print("Q4-VK-SG8 b\(bits) m=\(m) declined eligible=\(Qwen4VerifyQMM.sg8Eligible(m: m, k: k, n: n, bits: bits, groupSize: 64, dtype: .bfloat16))")
+                #expect(m == 3)
+                continue
+            }
+            eval(got, want)
+            let diff = abs(got.asType(.float32) - want.asType(.float32)).max().item(Float.self)
+            let scale = abs(want.asType(.float32)).max().item(Float.self)
+            print("Q4-VK-SG8 b\(bits) m=\(m) maxDiff=\(diff) absMax=\(scale)")
+            #expect(diff <= scale * 0.02)
+
+            let wantSilu = { (a: MLXArray) in a / (1 + exp(-a.asType(.float32))).asType(a.dtype) }
+            let upOut = quantizedMatmul(
+                x, up.weight, scales: up.scales, biases: up.biases, transpose: true,
+                groupSize: 64, bits: bits)
+            let wantH = wantSilu(got) * upOut
+            guard let fused = Qwen4VerifyQMM.swiglu(gate: gate, up: up, x: x) else {
+                Issue.record("b\(bits) m=\(m): the fused swiglu declined")
+                continue
+            }
+            eval(fused, wantH)
+            let fdiff = abs(fused.asType(.float32) - wantH.asType(.float32)).max().item(Float.self)
+            let fscale = abs(wantH.asType(.float32)).max().item(Float.self)
+            print("Q4-VK-SG8-SWIGLU b\(bits) m=\(m) maxDiff=\(fdiff) absMax=\(fscale)")
+            #expect(fdiff <= fscale * 0.02)
+        }
+    }
+}

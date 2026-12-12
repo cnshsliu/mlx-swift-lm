@@ -1,0 +1,146 @@
+// Verify-shape quantized matmul: the `sg8` kernels.
+//
+// Ported from oMLX `omlx/patches/qwen35_verify_qmm.py` (Apache-2.0,
+// https://github.com/jundot/omlx), whose sg8 kernels are adapted from MTPLX
+// (Copyright 2026 Youssof Altoukhi, Apache-2.0) and Splash (Apache-2.0,
+// https://github.com/incoai/splash).
+//
+// Stock affine `quantizedMatmul` reads each weight once per 5-row tile and then
+// switches to a general qmm, so a DFlash / MTP verify block of 4..8 rows pays a
+// per-row penalty. `sg8` computes C^T = W X^T with simdgroup matrices whose A
+// operands are built in registers from one packed weight word per 32 inputs,
+// encoding `128 + q` exactly; the group fold removes `128 * sum(x)` and applies
+// scale and bias, so one pass over the weights serves every row. Two matrices
+// in one launch give the dense MLP's gate/up/SiLU.
+//
+// Ported: `sg8` only. Not ported (oMLX has them, this file says so rather than
+// pretending otherwise): the `split-K` and `msg` morphologies, the `mma` tile
+// kernel for 7..24 rows, the M1-class routes (`m1_verify_qmm` / `m1_verify_mma`
+// — `_m1_route` below always says no), the NAX skinny tensor-unit kernel
+// (M5-only), `vk_group_sg8`'s multi-projection single launch, and oMLX's
+// thread-local "armed verifier" that also fuses the residual add with the next
+// RMSNorm. `NOVAMLX_QWEN4_VERIFY_QMM=0` turns this off.
+
+import Foundation
+import MLX
+import MLXNN
+
+public enum Qwen4VerifyQMM {
+    nonisolated(unsafe) public static var isEnabled =
+        ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_VERIFY_QMM"] != "0"
+
+    /// oMLX `_MIN_SG8_ROUTE_N`, `_SG8_MIN_ROWS`, `_SUM_GROUP`.
+    static let minSG8RouteN = 1024
+    static let sg8MinRows = 4
+    static let sg8MaxRows = 8
+    static let sumGroup = 64
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var kernels: [String: MLXFast.MLXFastKernel] = [:]
+
+    /// oMLX `_sg8_geometry`: simdgroups per threadgroup (the K split) and the
+    /// number of 8-column tiles each simdgroup owns.
+    public static func geometry(k: Int, n: Int) -> (nsg: Int, ct: Int) {
+        if n >= 65536 { return (4, 4) }
+        return (8, k >= 16384 ? 2 : 1)
+    }
+
+    /// oMLX `sg8_eligible`, with `_m1_route` treated as false (the M1-class
+    /// kernels are not ported, so nothing competes with sg8 here).
+    public static func sg8Eligible(m: Int, k: Int, n: Int, bits: Int, groupSize: Int, dtype: DType)
+        -> Bool
+    {
+        let (nsg, ct) = geometry(k: k, n: n)
+        return [2, 3, 4, 5, 6].contains(bits) && [32, 64, 128].contains(groupSize)
+            && (dtype == .bfloat16 || dtype == .float16)
+            && sg8MinRows <= m && m <= sg8MaxRows
+            && k % (groupSize * nsg) == 0 && n % (8 * ct) == 0 && n >= minSG8RouteN
+    }
+
+    private static func kernel(mats: Int, sums: Bool, half: Bool) -> MLXFast.MLXFastKernel {
+        let name = "omlx_vk_sg8_m\(mats)" + (sums ? "_xs" : "") + (half ? "_fp16" : "")
+        lock.lock()
+        defer { lock.unlock() }
+        if let hit = kernels[name] { return hit }
+        let entry = Qwen4VerifyQMMKernels.sg8.first {
+            $0.mats == mats && $0.sums == sums && $0.half == half
+        }!
+        var inputs = ["x", "w_q", "scales", "biases"]
+        if mats == 2 { inputs += ["w_q2", "scales2", "biases2"] }
+        if sums { inputs.append("xs") }
+        let built = MLXFast.metalKernel(
+            name: name, inputNames: inputs, outputNames: ["y"], source: entry.source)
+        kernels[name] = built
+        return built
+    }
+
+    /// `(M, K) x (N, K)^T -> (M, N)` on the sg8 kernel. `x` is row-contiguous.
+    static func call(
+        _ x: MLXArray, mats: Int, weights: [MLXArray], groupSize: Int, bits: Int, sums: MLXArray?
+    ) -> MLXArray {
+        let m = x.dim(0)
+        let k = x.dim(1)
+        let n = weights[0].dim(0)
+        let (nsg, ct) = geometry(k: k, n: n)
+        let useSums = sums != nil && groupSize == sumGroup
+        let half = x.dtype == .float16
+        let out = kernel(mats: mats, sums: useSums, half: half)(
+            [x] + weights + (useSums ? [sums!] : []),
+            template: [
+                ("T", x.dtype), ("K", k), ("N", n), ("M", m), ("BITS", bits), ("GS", groupSize),
+                ("NSG", nsg), ("CT", ct),
+            ],
+            grid: (32 * nsg, n / (8 * ct), 1), threadGroup: (32 * nsg, 1, 1),
+            outputShapes: [[m, n]], outputDTypes: [x.dtype])
+        return out[0]
+    }
+
+    /// oMLX `vk_qmm_sg8`: one projection, 4..8 rows.
+    public static func qmm(
+        _ x: MLXArray, weight: MLXArray, scales: MLXArray, biases: MLXArray?,
+        groupSize: Int, bits: Int, sums: MLXArray? = nil
+    ) -> MLXArray? {
+        guard isEnabled, x.ndim == 2, let biases,
+            sg8Eligible(
+                m: x.dim(0), k: x.dim(1), n: weight.dim(0), bits: bits, groupSize: groupSize,
+                dtype: x.dtype)
+        else { return nil }
+        return call(
+            x.contiguous(), mats: 1, weights: [weight, scales, biases], groupSize: groupSize,
+            bits: bits, sums: sums)
+    }
+
+    /// oMLX `vk_swiglu_sg8`: `silu(x @ gate^T) * (x @ up^T)` in one pass over
+    /// both weight banks.
+    public static func swiglu(
+        gate: QuantizedLinear, up: QuantizedLinear, x: MLXArray, sums: MLXArray? = nil
+    ) -> MLXArray? {
+        guard isEnabled, x.ndim == 2,
+            gate.bits == up.bits, gate.groupSize == up.groupSize,
+            gate.mode == .affine, up.mode == .affine,
+            gate.bias == nil, up.bias == nil,
+            let gw = gate.biases, let uw = up.biases,
+            sg8Eligible(
+                m: x.dim(0), k: x.dim(1), n: gate.weight.dim(0), bits: gate.bits,
+                groupSize: gate.groupSize, dtype: x.dtype),
+            up.weight.dim(0) == gate.weight.dim(0)
+        else { return nil }
+        _ = gw
+        _ = uw
+        return call(
+            x.contiguous(), mats: 2,
+            weights: [gate.weight, gate.scales, gate.biases!, up.weight, up.scales, up.biases!],
+            groupSize: gate.groupSize, bits: gate.bits, sums: sums)
+    }
+
+    /// oMLX `sg8_swiglu_eligible`.
+    public static func swigluEligible(gate: QuantizedLinear, up: QuantizedLinear, x: MLXArray)
+        -> Bool
+    {
+        gate.bits == up.bits && gate.groupSize == up.groupSize && gate.bias == nil
+            && up.bias == nil && gate.weight.dim(0) == up.weight.dim(0)
+            && sg8Eligible(
+                m: x.dim(0) * x.dim(1), k: x.dim(-1), n: gate.weight.dim(0), bits: gate.bits,
+                groupSize: gate.groupSize, dtype: x.dtype)
+    }
+}

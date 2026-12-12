@@ -17,6 +17,8 @@ import MLX
 import MLXNN
 
 public enum RowExactQMV {
+    /// Only `Qwen4AttnFused` calls in here today, and that path is off by
+    /// default; `NOVAMLX_QWEN4_ROW_EXACT=0` disables the kernels themselves.
     nonisolated(unsafe) public static var isEnabled =
         ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_ROW_EXACT"] != "0"
 

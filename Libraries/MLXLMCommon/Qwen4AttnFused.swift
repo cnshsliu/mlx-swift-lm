@@ -26,8 +26,14 @@ import MLX
 import MLXNN
 
 public enum Qwen4AttnFused {
+    /// Off by default: the kernels are ported and bit-exact against the composed
+    /// path (Qwen4AttnFusedTests), but on this M4 Max a verify forward got
+    /// *slower* with them on (rows 1/4/6/8: 8.2/12.2/14.5/16.7 ms -> 8.9/16.1/31/73
+    /// ms across two runs, machine load included), because oMLX's plans and the
+    /// unrolled row-exact tiles it pairs them with were measured on class "d"
+    /// GPUs. `NOVAMLX_QWEN4_ATTN_FUSED=1` turns them on.
     nonisolated(unsafe) public static var isEnabled =
-        ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_ATTN_FUSED"] != "0"
+        ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_ATTN_FUSED"] == "1"
 
     public static let maxRows = 16  // oMLX MAX_ROWS
     static let twoPassKeys = 1024  // oMLX _TWO_PASS_KEYS
