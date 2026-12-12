@@ -934,6 +934,11 @@ final class Qwen4ExpQSAIndexer: Module {
         let mask: MLXArray?
         /// [1, tokenBudget] int32, chronological; nil when the call is dense.
         let gatheredTokens: MLXArray?
+        /// Verify windows (S > 1): the same rows per query plus the validity of
+        /// each slot, because the selection width is fixed while a row may own
+        /// fewer complete blocks.
+        var gatheredRows: MLXArray?
+        var gatheredValid: MLXArray?
     }
 
     func fromProjected(
@@ -1024,9 +1029,31 @@ final class Qwen4ExpQSAIndexer: Module {
         let causal = tokenIndices.reshaped([1, 1, keyLen]) .< queryEnds.reshaped([1, S, 1])
         let useSparse = completeCounts .> blockTopk
         selectedTokens = MLX.where(useSparse.reshaped([1, S, 1]), selectedTokens .|| tail, causal)
-        guard S == 1 else {
+        guard S > 1 else {
             return QSASelection(mask: selectedTokens.expandedDimensions(axis: 1), gatheredTokens: nil)
         }
+        // oMLX `batched_causal_block_selection`, for a verify window: every row
+        // gets its own chronological token list plus the validity of each slot
+        // (a row early in the window owns fewer complete blocks).
+        let blockOffsets = MLXArray(Int32(0) ..< Int32(compressRatio))
+        let chosen = MLX.sorted(selected, axis: -1).asType(.int32)  // [B, S, blockTopk]
+        let chosenCount = chosen.dim(-1)
+        let blockTokens = (chosen.reshaped([B, S, chosenCount, 1]) * Int32(compressRatio)
+            + blockOffsets).reshaped([B, S, chosenCount * compressRatio])
+        let tailWidth = compressRatio - 1
+        let blockTail = completeCounts.reshaped([B, S, 1]) * Int32(compressRatio)
+            + MLXArray(Int32(0) ..< Int32(tailWidth))
+        let rows = concatenated([blockTokens, blockTail], axis: -1)
+        let rowValid = concatenated(
+            [
+                MLX.repeated(
+                    chosen .< completeCounts.reshaped([B, S, 1]), count: compressRatio, axis: -1),
+                blockTail .< queryEnds.reshaped([B, S, 1]),
+            ], axis: -1)
+        return QSASelection(
+            mask: selectedTokens.expandedDimensions(axis: 1), gatheredTokens: nil,
+            gatheredRows: MLX.where(rowValid, rows, 0).reshaped([B * S, rows.dim(-1)]),
+            gatheredValid: rowValid.reshaped([B * S, rows.dim(-1)]))
         // The same rows the mask allows, in chronological order: the top
         // `blockTopk` complete blocks expanded, then the incomplete tail.
         let blocks = MLX.sorted(selected[0, 0, 0...], axis: -1)
@@ -1048,6 +1075,15 @@ final class Qwen4ExpAttention: Module {
     /// `NOVAMLX_QWEN4_QSA_GATHER=0` keeps the dense masked attention.
     nonisolated(unsafe) static var qsaGatherEnabled =
         ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_QSA_GATHER"] != "0"
+
+    /// The verify-window gather (oMLX `contiguous_causal_gathered_qsa`) is
+    /// opt-in: `Qwen4QSAGatherTests.testQwen4GatheredWindowMatchesDenseMaskedWindow`
+    /// measures a difference larger than rounding against the dense masked path
+    /// on random weights (maxDiff 0.014..0.043 at absMax 0.12..0.14), so the
+    /// per-row selection built here is not yet the mask the indexer applies. The
+    /// single-row gather is bit-identical and stays on.
+    nonisolated(unsafe) static var qsaGatherWindowEnabled =
+        ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_QSA_GATHER_WINDOW"] == "1"
 
     let attentionHeads: Int
     let kvHeads: Int
@@ -1185,7 +1221,54 @@ final class Qwen4ExpAttention: Module {
         .transposed(0, 2, 1, 3)
         .reshaped(B, L, -1)
 
+        // oMLX `contiguous_causal_gathered_qsa`: a verify window attends to the
+        // rows each of its queries selected, so the gather width is the token
+        // budget rather than the cache length.
+        if L > 1, Self.qsaGatherEnabled, Self.qsaGatherWindowEnabled, B == 1, L <= Qwen4AttnFused.maxRows,
+            let selected = selection.gatheredRows, let valid = selection.gatheredValid,
+            let qsa = cache as? QSAKVCache, type(of: qsa) == QSAKVCache.self,
+            qsa.positionDelta == 0
+        {
+            let (cachedKeys, cachedValues) = qsa.update(keys: keys, values: values)
+            let gathered = gatheredAttention(
+                queries: queries, keys: cachedKeys, values: cachedValues,
+                selected: selected, valid: valid)
+            return oProj(sigmoidMultiply(gathered.reshaped(B, L, -1), gate))
+        }
+
         return oProj(sigmoidMultiply(output, gate))
+    }
+
+    /// oMLX `_gather_kv_rows_stored` at batch one: take along the stored token
+    /// axis, then lay the result out as [rows, kvHeads, width, headDim].
+    private func gatherRows(_ cache: MLXArray, indices: MLXArray) -> MLXArray {
+        let rows = indices.dim(0)
+        let width = indices.dim(1)
+        let taken = MLX.take(cache[0], indices.flattened().asType(.int32), axis: 1)
+        return taken.reshaped([kvHeads, rows, width, headDim]).transposed(1, 0, 2, 3)
+    }
+
+    /// oMLX `contiguous_causal_gathered_qsa`, the portable branch: grouped fp32
+    /// score matmul, divide by sqrt(headDim), invalid slots to the float minimum,
+    /// softmax over the gathered axis, cast back to the activation dtype, then
+    /// the value product.
+    func gatheredAttention(
+        queries: MLXArray, keys: MLXArray, values: MLXArray,
+        selected: MLXArray, valid: MLXArray
+    ) -> MLXArray {
+        let rows = selected.dim(0)
+        let groups = attentionHeads / kvHeads
+        let gk = gatherRows(keys, indices: selected)
+        let gv = gatherRows(values, indices: selected)
+        let q = queries.transposed(0, 2, 1, 3)[0]
+            .reshaped([rows, kvHeads, groups, headDim]).asType(.float32)
+        var scores = MLX.matmul(q, gk.asType(.float32).transposed(0, 1, 3, 2))
+        scores = scores / sqrt(Float(headDim))
+        scores = MLX.where(
+            valid[0..., .newAxis, .newAxis, 0...], scores,
+            MLXArray(-Float.greatestFiniteMagnitude))
+        let probs = softmax(scores, axis: -1).asType(queries.dtype)
+        return MLX.matmul(probs, gv).reshaped([rows, attentionHeads * headDim])
     }
 
     /// `inv_freq` and the MRoPE axis of every frequency pair, built once.
