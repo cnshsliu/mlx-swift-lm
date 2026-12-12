@@ -227,4 +227,70 @@ public enum Qwen4VerifyQMM {
         guard let y = launch(name, m: m, kParts: kParts, gridY: n / 4, threadgroups: kParts) else { return nil }
         return m0 < m ? y[0 ..< m0, 0...] : y
     }
+
+    // MARK: - mma (oMLX `vk_qmm_mma`, 7..24 rows)
+
+    /// oMLX `_MMA_BN`, `_MMA_BK`, `_MMA_NSG`, `_MIN_MMA_ROUTE_N`, `_NAX_MMA_MAX_ROWS`.
+    static let mmaBN = 16
+    static let mmaBK = 32
+    static let mmaNSG = 8
+    static let minMmaRouteN = 4096
+    static let mmaMaxRows = 24  // `_NAX_MMA_MAX_ROWS` (16) applies to NAX GPUs only
+
+    /// oMLX `mma_eligible`.
+    public static func mmaEligible(m: Int, k: Int, n: Int, bits: Int, groupSize: Int, dtype: DType)
+        -> Bool
+    {
+        [2, 3, 4, 5, 6, 8].contains(bits) && [32, 64, 128].contains(groupSize)
+            && (dtype == .bfloat16 || dtype == .float16)
+            && 7 <= m && m <= mmaMaxRows
+            && k % (mmaBK * mmaNSG) == 0 && n % mmaBN == 0 && n >= minMmaRouteN
+    }
+
+    /// oMLX `vk_qmm_mma`: `(M, K) x (N, K)^T -> (M, N)` for 7..24 rows. Each
+    /// simdgroup dequantizes its own K chunk of a 16-column weight tile into
+    /// threadgroup memory once and multiplies it against every row tile, so a
+    /// batch of rows is one pass over the weights.
+    public static func mma(
+        _ x: MLXArray, weight: MLXArray, scales: MLXArray, biases: MLXArray?,
+        bits: Int, groupSize: Int
+    ) -> MLXArray? {
+        guard isEnabled, x.ndim == 2, let biases,
+            mmaEligible(
+                m: x.dim(0), k: x.dim(1), n: weight.dim(0), bits: bits, groupSize: groupSize,
+                dtype: x.dtype)
+        else { return nil }
+        let m0 = x.dim(0)
+        let k = x.dim(1)
+        let n = weight.dim(0)
+        let rowTiles = (m0 + 7) / 8
+        let bm = 8 * rowTiles
+        let rows = m0 < bm
+            ? concatenated([x.contiguous(), MLXArray.zeros([bm - m0, k], dtype: x.dtype)], axis: 0)
+            : x.contiguous()
+        let name = "omlx_vk_mma_rt\(rowTiles)_k\(k)_q\(bits)_gs\(groupSize)_\(x.dtype == .float16 ? "fp16" : "bf16")"
+        guard let entry = Qwen4VerifyQMMMmaKernels.all.first(where: {
+            $0.rowTiles == rowTiles && $0.bits == bits && $0.groupSize == groupSize
+        }) else { return nil }
+        let kernel = mmaKernel(name, entry: entry)
+        let out = kernel(
+            [rows, weight, scales, biases, MLXArray(Int32(n))],
+            template: [("T", x.dtype), ("K", k)],
+            grid: (32 * mmaNSG, n / mmaBN, 1), threadGroup: (32 * mmaNSG, 1, 1),
+            outputShapes: [[bm, n]], outputDTypes: [x.dtype])
+        return m0 < bm ? out[0][0 ..< m0, 0...] : out[0]
+    }
+
+    private static func mmaKernel(
+        _ name: String, entry: Qwen4VerifyQMMMmaKernels.Entry
+    ) -> MLXFast.MLXFastKernel {
+        lock.lock()
+        defer { lock.unlock() }
+        if let hit = kernels[name] { return hit }
+        let built = MLXFast.metalKernel(
+            name: name, inputNames: ["x", "w_q", "scales", "biases", "N_size"],
+            outputNames: ["y"], source: entry.source, header: entry.header + "\n")
+        kernels[name] = built
+        return built
+    }
 }

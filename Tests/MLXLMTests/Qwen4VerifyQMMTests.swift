@@ -20,7 +20,7 @@ func testQwen4VerifyQMMsg8MatchesStockQuantizedMatmul() throws {
     RowExactQMV.isEnabled = true
     defer { Qwen4VerifyQMM.isEnabled = savedQMM; RowExactQMV.isEnabled = savedRowExact }
     let k = 1024
-    let n = 2048
+    let n = 4096  // >= _MIN_MMA_ROUTE_N
     for bits in [4, 6] {
         let gateW = MLXRandom.normal([n, k]).asType(.bfloat16)
         let upW = MLXRandom.normal([n, k]).asType(.bfloat16)
@@ -98,6 +98,42 @@ func testQwen4VerifyQMMSplitKMatchesStockQuantizedMatmul() throws {
             let diff = abs(got.asType(.float32) - want.asType(.float32)).max().item(Float.self)
             let magnitude = abs(want.asType(.float32)).max().item(Float.self)
             print("Q4-VK-QMM b\(bits) m=\(m) maxDiff=\(diff) absMax=\(magnitude)")
+            #expect(diff <= magnitude * 0.02)
+        }
+    }
+}
+
+/// oMLX `vk_qmm_mma`: the 7..24-row tile kernel against stock
+/// `quantizedMatmul`. Each simdgroup dequantizes its K chunk of a 16-column tile
+/// once, so a batch of rows is one pass over the weights.
+@Test(.serialized)
+func testQwen4VerifyQMMMmaMatchesStockQuantizedMatmul() throws {
+    Qwen4KernelTestGate.enter()
+    defer { Qwen4KernelTestGate.leave() }
+    let saved = Qwen4VerifyQMM.isEnabled
+    Qwen4VerifyQMM.isEnabled = true
+    defer { Qwen4VerifyQMM.isEnabled = saved }
+    let k = 1024  // % (BK * NSG) == % 256
+    let n = 4096  // >= _MIN_MMA_ROUTE_N
+    for bits in [4, 8] {
+        let w = MLXRandom.normal([n, k]).asType(.bfloat16)
+        let q = quantized(w, groupSize: 64, bits: bits)
+        for m in [6, 7, 8, 16, 24] {
+            let x = (MLXRandom.normal([m, k]) * 0.25).asType(.bfloat16)
+            let want = quantizedMatmul(
+                x, q.wq, scales: q.scales, biases: q.biases, transpose: true, groupSize: 64,
+                bits: bits)
+            guard let got = Qwen4VerifyQMM.mma(
+                x, weight: q.wq, scales: q.scales, biases: q.biases, bits: bits, groupSize: 64)
+            else {
+                print("Q4-VK-MMA b\(bits) m=\(m) declined")
+                #expect(m == 6)
+                continue
+            }
+            eval(got, want)
+            let diff = abs(got.asType(.float32) - want.asType(.float32)).max().item(Float.self)
+            let magnitude = abs(want.asType(.float32)).max().item(Float.self)
+            print("Q4-VK-MMA b\(bits) m=\(m) maxDiff=\(diff) absMax=\(magnitude)")
             #expect(diff <= magnitude * 0.02)
         }
     }
