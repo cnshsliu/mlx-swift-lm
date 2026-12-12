@@ -38,8 +38,6 @@ func testQwen4GatheredDecodeMatchesDenseMaskedAttention() throws {
     // One query row, the same cache state, the two paths.
     let probe = MLXRandom.normal([1, 1, cfg.hiddenSize]).asType(.bfloat16)
     guard let before = cache.copy() as? QSAKVCache else { Issue.record("no cache copy"); return }
-    let selection = attn.indexer.callAsFunction(
-        probe, cache: (cache.copy() as! QSAKVCache), positionIds: nil)
     Qwen4ExpAttention.qsaGatherEnabled = false
     let dense = attn(probe, mask: .causal, cache: before, positionIds: nil)
     let gathered = attn(probe, mask: .causal, cache: cache, positionIds: nil)
@@ -51,11 +49,9 @@ func testQwen4GatheredDecodeMatchesDenseMaskedAttention() throws {
     print("Q4-QSA-GATHER maxDiff=\(maxDiff) absMax=\(scale)")
     // Not bit-identical: the gathered rows take a different SDPA plan than the
     // masked scan over the full cache.
-    let maskValues = selection.mask!.reshaped(-1).asArray(Bool.self)
-    let allowed = maskValues.enumerated().compactMap { $0.element ? Int32($0.offset) : nil }
-    let want = selection.gatheredTokens!.flattened().asArray(Int32.self)
-    let aSet = Set(allowed), wSet = Set(want)
-    print("Q4-QSA-SETS keyLen=\(maskValues.count) maskCount=\(aSet.count) gatherCount=\(wSet.count) maskOnly=\(aSet.subtracting(wSet).sorted()) gatherOnly=\(wSet.subtracting(aSet).sorted())")
+    // The set comparison lives in the window test (`Q4-QSA-SELECT`), where both
+    // arrays are evaluated against each other; probing it here too forced a
+    // lazy MLX evaluation of a mask built on a third cache copy and trapped.
     #expect(maxDiff <= max(scale * 0.05, 0.02))
 }
 

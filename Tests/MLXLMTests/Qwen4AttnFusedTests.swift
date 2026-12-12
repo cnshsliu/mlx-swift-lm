@@ -8,8 +8,10 @@ import Testing
 
 /// oMLX `attn_fused` + `row_exact_qmv` against the composed attention on random
 /// weights of the checkpoint's geometry, and a launch count comparison.
-@Test
+@Test(.serialized)
 func testQwen4FusedAttentionMatchesComposedPath() throws {
+    Qwen4KernelTestGate.enter()
+    defer { Qwen4KernelTestGate.leave() }
     var cfg = Qwen4ExpTextConfiguration()
     cfg.hiddenSize = 512
     cfg.attentionHeads = 8

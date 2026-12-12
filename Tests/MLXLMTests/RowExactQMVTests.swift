@@ -9,8 +9,10 @@ import Testing
 /// Row-exact projections: every row of a multi-row call must equal the stock
 /// one-row `quantizedMatmul` of the same weights, bit for bit (oMLX
 /// `row_exact_qmv`).
-@Test
+@Test(.serialized)
 func testRowExactQMVRowsMatchOneRowQuantizedMatmul() throws {
+    Qwen4KernelTestGate.enter()
+    defer { Qwen4KernelTestGate.leave() }
     let hidden = 512
     let n = 1024
     for bits in [4, 8] {
@@ -50,8 +52,10 @@ func testRowExactQMVRowsMatchOneRowQuantizedMatmul() throws {
 
 /// A group of same-input projections in one launch (oMLX
 /// `quantized_linears_tiled`).
-@Test
+@Test(.serialized)
 func testRowExactQMVTiledGroupMatchesSeparateCalls() throws {
+    Qwen4KernelTestGate.enter()
+    defer { Qwen4KernelTestGate.leave() }
     let hidden = 512
     let sizes = [1024, 512, 256, 256]
     let linears = sizes.map { size -> QuantizedLinear in

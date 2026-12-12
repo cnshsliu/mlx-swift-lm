@@ -9,8 +9,16 @@ import Testing
 /// oMLX's `sg8` verify kernels against stock `quantizedMatmul`. oMLX documents
 /// that the lane-strided fp32 accumulation differs from qmm at bf16 tail-ULP
 /// level, so the assertion is a tolerance and the numbers are printed.
-@Test
+@Test(.serialized)
 func testQwen4VerifyQMMsg8MatchesStockQuantizedMatmul() throws {
+    Qwen4KernelTestGate.enter()
+    defer { Qwen4KernelTestGate.leave() }
+    // The kernels are off by default on this GPU; the test drives them directly.
+    let savedQMM = Qwen4VerifyQMM.isEnabled
+    let savedRowExact = RowExactQMV.isEnabled
+    Qwen4VerifyQMM.isEnabled = true
+    RowExactQMV.isEnabled = true
+    defer { Qwen4VerifyQMM.isEnabled = savedQMM; RowExactQMV.isEnabled = savedRowExact }
     let k = 1024
     let n = 2048
     for bits in [4, 6] {
@@ -62,8 +70,13 @@ func testQwen4VerifyQMMsg8MatchesStockQuantizedMatmul() throws {
 /// oMLX `vk_qmm` (split-K / msg): the verify-shape matmul against stock
 /// `quantizedMatmul`. fp32 lane-strided accumulation differs from qmm at bf16
 /// tail-ULP level, so the test prints the difference and asserts a tolerance.
-@Test
+@Test(.serialized)
 func testQwen4VerifyQMMSplitKMatchesStockQuantizedMatmul() throws {
+    Qwen4KernelTestGate.enter()
+    defer { Qwen4KernelTestGate.leave() }
+    let savedQMM = Qwen4VerifyQMM.isEnabled
+    Qwen4VerifyQMM.isEnabled = true
+    defer { Qwen4VerifyQMM.isEnabled = savedQMM }
     let k = 2048
     let n = 20480
     for bits in [4, 8] {

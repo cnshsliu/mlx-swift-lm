@@ -1049,12 +1049,10 @@ final class Qwen4ExpQSAIndexer: Module {
         let causal = tokenIndices.reshaped([1, 1, keyLen]) .< queryEnds.reshaped([1, S, 1])
         let useSparse = completeCounts .> blockTopk
         selectedTokens = MLX.where(useSparse.reshaped([1, S, 1]), selectedTokens .|| tail, causal)
-        guard S > 1 else {
-            return QSASelection(mask: selectedTokens.expandedDimensions(axis: 1), gatheredTokens: nil)
-        }
-        // oMLX `batched_causal_block_selection`, for a verify window: every row
-        // gets its own chronological token list plus the validity of each slot
-        // (a row early in the window owns fewer complete blocks).
+        // oMLX `batched_causal_block_selection`: every row gets its own
+        // chronological token list plus the validity of each slot (a row early in
+        // the window owns fewer complete blocks). For one row this is the list the
+        // decode gather uses (`gatheredTokens`), kept for that call site.
         let blockOffsets = MLXArray(Int32(0) ..< Int32(compressRatio))
         let chosen = MLX.sorted(selected, axis: -1).asType(.int32)  // [B, S, blockTopk]
         let chosenCount = chosen.dim(-1)
@@ -1070,24 +1068,13 @@ final class Qwen4ExpQSAIndexer: Module {
                     chosen .< completeCounts.reshaped([B, S, 1]), count: compressRatio, axis: -1),
                 blockTail .< queryEnds.reshaped([B, S, 1]),
             ], axis: -1)
+        let flatRows = MLX.where(rowValid, rows, 0).reshaped([B * S, rows.dim(-1)])
+        let flatValid = rowValid.reshaped([B * S, rows.dim(-1)])
         return QSASelection(
-            mask: selectedTokens.expandedDimensions(axis: 1), gatheredTokens: nil,
-            gatheredRows: MLX.where(rowValid, rows, 0).reshaped([B * S, rows.dim(-1)]),
-            gatheredValid: rowValid.reshaped([B * S, rows.dim(-1)]))
-        // The same rows the mask allows, in chronological order: the top
-        // `blockTopk` complete blocks expanded, then the incomplete tail.
-        let blocks = MLX.sorted(selected[0, 0, 0...], axis: -1)
-        let offsets = MLXArray(Int32(0) ..< Int32(compressRatio))
-        var gathered = (blocks.reshaped([-1, 1]) * Int32(compressRatio) + offsets)
-            .flattened()
-            .reshaped([1, -1])
-        if keyLen - completeKeyLen > 0 {
-            gathered = concatenated(
-                [gathered, MLXArray(Int32(completeKeyLen) ..< Int32(keyLen)).reshaped([1, -1])],
-                axis: -1)
-        }
-        return QSASelection(
-            mask: selectedTokens.expandedDimensions(axis: 1), gatheredTokens: gathered)
+            mask: selectedTokens.expandedDimensions(axis: 1),
+            // The single-row decode gather reads `gatheredTokens`.
+            gatheredTokens: S == 1 ? flatRows[0 ..< 1, 0...] : nil,
+            gatheredRows: flatRows, gatheredValid: flatValid)
     }
 }
 
@@ -1096,11 +1083,13 @@ final class Qwen4ExpAttention: Module {
     nonisolated(unsafe) static var qsaGatherEnabled =
         ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_QSA_GATHER"] != "0"
 
-    /// The verify-window gather (oMLX `contiguous_causal_gathered_qsa`) is
-    /// opt-in until the real-checkpoint comparison of the new "exactly k blocks"
-    /// mask against the mlx-lm reference output is done; once that matches it
-    /// becomes the default with `NOVAMLX_QWEN4_QSA_GATHER_WINDOW=0` as the kill
-    /// switch. The single-row gather is bit-identical and already on.
+    /// BROKEN, kept off: the window gather selects exactly the rows the mask
+    /// allows (`Qwen4QSAGatherTests` measures setEqual=true) but its attention
+    /// math does not reproduce the masked SDPA result - on random weights the
+    /// output differs by ~0.18 against a magnitude of ~0.12, i.e. wrong, not
+    /// rounding. `NOVAMLX_QWEN4_QSA_GATHER_WINDOW=1` enables it for whoever fixes
+    /// it; nothing on the default path uses it. The single-row gather is
+    /// bit-identical and stays on.
     nonisolated(unsafe) static var qsaGatherWindowEnabled =
         ProcessInfo.processInfo.environment["NOVAMLX_QWEN4_QSA_GATHER_WINDOW"] == "1"
 

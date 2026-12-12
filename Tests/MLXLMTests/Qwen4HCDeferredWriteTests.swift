@@ -9,8 +9,10 @@ import Testing
 /// oMLX `hc_fused.fused_forward(..., write=)`: the pending residual add applied
 /// inside the norm launch must leave every output bit-identical to writing the
 /// stream first and running the ordinary fused forward on it.
-@Test
+@Test(.serialized)
 func testQwen4HyperConnectionDeferredWriteMatchesEagerWrite() throws {
+    Qwen4KernelTestGate.enter()
+    defer { Qwen4KernelTestGate.leave() }
     let hc = 4, hidden = 256, lowrank = 128, width = hc * hidden
     func qlinear(_ out: Int, _ inp: Int) -> QuantizedLinear {
         let q = quantized(MLXRandom.normal([out, inp]).asType(.bfloat16), groupSize: 64, bits: 4)
