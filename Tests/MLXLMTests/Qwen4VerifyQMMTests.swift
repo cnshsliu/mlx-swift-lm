@@ -58,3 +58,34 @@ func testQwen4VerifyQMMsg8MatchesStockQuantizedMatmul() throws {
         }
     }
 }
+
+/// oMLX `vk_qmm` (split-K / msg): the verify-shape matmul against stock
+/// `quantizedMatmul`. fp32 lane-strided accumulation differs from qmm at bf16
+/// tail-ULP level, so the test prints the difference and asserts a tolerance.
+@Test
+func testQwen4VerifyQMMSplitKMatchesStockQuantizedMatmul() throws {
+    let k = 2048
+    let n = 20480
+    for bits in [4, 8] {
+        let w = MLXRandom.normal([n, k]).asType(.bfloat16)
+        let q = quantized(w, groupSize: 64, bits: bits)
+        for m in [2, 3, 4, 6] {
+            let x = (MLXRandom.normal([m, k]) * 0.25).asType(.bfloat16)
+            let want = quantizedMatmul(
+                x, q.wq, scales: q.scales, biases: q.biases, transpose: true, groupSize: 64,
+                bits: bits)
+            guard let got = Qwen4VerifyQMM.qmm(
+                x, weight: q.wq, scales: q.scales, biases: q.biases, bits: bits, groupSize: 64)
+            else {
+                print("Q4-VK-QMM b\(bits) m=\(m) declined")
+                #expect(m == 2)
+                continue
+            }
+            eval(got, want)
+            let diff = abs(got.asType(.float32) - want.asType(.float32)).max().item(Float.self)
+            let magnitude = abs(want.asType(.float32)).max().item(Float.self)
+            print("Q4-VK-QMM b\(bits) m=\(m) maxDiff=\(diff) absMax=\(magnitude)")
+            #expect(diff <= magnitude * 0.02)
+        }
+    }
+}

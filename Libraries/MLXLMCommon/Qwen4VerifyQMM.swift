@@ -143,4 +143,81 @@ public enum Qwen4VerifyQMM {
                 m: x.dim(0) * x.dim(1), k: x.dim(-1), n: gate.weight.dim(0), bits: gate.bits,
                 groupSize: gate.groupSize, dtype: x.dtype)
     }
+
+    // MARK: - split-K and msg (oMLX `vk_qmm`)
+
+    /// oMLX `_MIN_ROUTE_N` and `_MSG_NSG`.
+    static let minRouteN = 16384
+    static let msgNSG = 8
+
+    /// oMLX `vk_eligible`. At M = 2 the dispatch overhead eats the GPU win and
+    /// skipping it keeps depth-1 greedy output bit-identical to the unrouted path.
+    public static func vkEligible(m: Int, k: Int, n: Int, bits: Int, groupSize: Int, dtype: DType)
+        -> Bool
+    {
+        [4, 8].contains(bits) && [32, 64, 128].contains(groupSize)
+            && (dtype == .bfloat16 || dtype == .float16)
+            && 3 <= m && m <= 6 && k % 64 == 0 && n % 4 == 0 && n >= minRouteN
+    }
+
+    private static let capLock = NSLock()
+    nonisolated(unsafe) private static var captured: [String: MLXFast.MLXFastKernel] = [:]
+
+    /// The kernel behind oMLX's captured name, compiled once.
+    private static func captured(_ name: String) -> MLXFast.MLXFastKernel? {
+        capLock.lock()
+        defer { capLock.unlock() }
+        if let hit = captured[name] { return hit }
+        guard let entry = Qwen4VerifyQMM2Kernels.all.first(where: { $0.name == name })
+        else { return nil }
+        let built = MLXFast.metalKernel(
+            name: entry.name, inputNames: entry.inputs, outputNames: entry.outputs,
+            source: entry.source, header: entry.header + "\n")
+        captured[name] = built
+        return built
+    }
+
+    /// oMLX `vk_qmm`: `(M, K) x (N, K)^T -> (M, N)` for M in 3..6, split-K for
+    /// regular shapes and the msg tile for huge N (lm_head). Rows are padded up
+    /// to the kernel's M template.
+    public static func qmm(
+        _ x: MLXArray, weight: MLXArray, scales: MLXArray, biases: MLXArray?,
+        bits: Int, groupSize: Int
+    ) -> MLXArray? {
+        guard isEnabled, x.ndim == 2, let biases,
+            vkEligible(
+                m: x.dim(0), k: x.dim(1), n: weight.dim(0), bits: bits, groupSize: groupSize,
+                dtype: x.dtype)
+        else { return nil }
+        let m0 = x.dim(0)
+        let k = x.dim(1)
+        let n = weight.dim(0)
+        let rows = x.contiguous()
+
+        func launch(_ name: String, m: Int, kParts: Int, gridY: Int, threadgroups: Int)
+            -> MLXArray?
+        {
+            guard let kernel = captured(name) else { return nil }
+            let input = m0 < m ? concatenated([rows, MLXArray.zeros([m - m0, k], dtype: rows.dtype)], axis: 0) : rows
+            let out = kernel(
+                [input, weight, scales, biases, MLXArray(Int32(k)), MLXArray(Int32(n))],
+                template: [("T", rows.dtype)],
+                grid: (32 * threadgroups, gridY, 1), threadGroup: (32 * threadgroups, 1, 1),
+                outputShapes: [[m, n]], outputDTypes: [rows.dtype])
+            return out[0]
+        }
+
+        if n >= 100_000, n % (4 * msgNSG) == 0 {
+            let m = m0 <= 4 ? 4 : 6
+            let name = "omlx_vk_m\(m)_q\(bits)_nsg\(msgNSG)_gs\(groupSize)_\(x.dtype == .float16 ? "fp16" : "bf16")"
+            guard let y = launch(name, m: m, kParts: 1, gridY: (n + 4 * msgNSG - 1) / (4 * msgNSG), threadgroups: msgNSG) else { return nil }
+            return m0 < m ? y[0 ..< m0, 0...] : y
+        }
+
+        let m = max(2, min(6, m0))
+        let kParts = n >= 4096 ? 2 : 4
+        let name = "omlx_vk_ks_m\(m)_q\(bits)_kp\(kParts)_gs\(groupSize)_\(x.dtype == .float16 ? "fp16" : "bf16")"
+        guard let y = launch(name, m: m, kParts: kParts, gridY: n / 4, threadgroups: kParts) else { return nil }
+        return m0 < m ? y[0 ..< m0, 0...] : y
+    }
 }
