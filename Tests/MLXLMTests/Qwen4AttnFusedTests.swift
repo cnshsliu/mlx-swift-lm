@@ -60,15 +60,14 @@ func testQwen4FusedAttentionMatchesComposedPath() throws {
         let composed = attn(x, mask: .causal, cache: denseCache, positionIds: nil)
         Qwen4AttnFused.isEnabled = true
         RowExactQMV.isEnabled = true
-        let selection = attn.indexer(x, cache: fusedCache, positionIds: nil)
-        let fused = attn.fusedCall(
-            x, selection: selection, mask: .causal, cache: fusedCache, positionIds: nil)
-        guard let fused else {
-            // A decline means one of the gates (GPU class, quantized layout, row
-            // plan) refused; the composed path is the reference either way.
-            print("Q4-ATTN-FUSED rows=\(rows) declined reason=\(Qwen4ExpAttention.lastDecline)")
-            continue
+        let trace = Qwen4PathTrace()
+        let fused = Qwen4PathTrace.$current.withValue(trace) {
+            attn(x, mask: .causal, cache: fusedCache, positionIds: nil)
         }
+        #expect(trace[.fusedAttention] == 1)
+        #expect(trace[.gemv] == 0)
+        #expect(fusedCache.indexKeys?.dim(1) == 32 + rows)
+        #expect(fusedCache.offset == 32 + rows)
         eval(composed, fused)
         let reshaped = fused.reshaped(composed.shape)
         let maxDiff = abs(composed.asType(.float32) - reshaped.asType(.float32))

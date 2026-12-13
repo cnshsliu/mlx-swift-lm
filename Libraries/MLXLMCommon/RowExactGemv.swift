@@ -24,13 +24,12 @@ public enum RowExactGemv {
 
     /// `x @ weight.T` for a row-major `weight` [N, K], each row with the bits of
     /// its own one-row product. Nil for layouts the kernel does not cover.
-    /// Launch counter for the trace, so a run can show the row-exact gemv fired.
-    public nonisolated(unsafe) static var traceCount = 0
-
     public static func linear(weight: MLXArray, x: MLXArray) -> MLXArray? {
+        guard isEnabled, weight.ndim == 2, x.ndim > 0, weight.dim(1) > 0,
+            x.dim(-1) == weight.dim(1) else { return nil }
         let n = weight.dim(0), k = weight.dim(1)
         let rows = x.size / k
-        guard isEnabled, weight.ndim == 2,
+        guard
             weight.dtype == .bfloat16 || weight.dtype == .float16, x.dtype == weight.dtype,
             k % 128 == 0, k < 16 * n, n >= 4, rows > 1, rows <= maxRows
         else { return nil }

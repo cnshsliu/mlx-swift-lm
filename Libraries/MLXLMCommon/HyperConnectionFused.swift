@@ -24,10 +24,6 @@ public enum HyperConnectionFused {
     /// oMLX `MAX_ROWS`.
     public static let maxRows = 16
 
-    /// Rounds where the deferred write path was taken. A measurement, not a gate:
-    /// oMLX reports the same thing so a "ported" kernel can be told apart from a
-    /// live one in a log.
-    nonisolated(unsafe) public static var writeRounds = 0
     static let v2MaxRows = 6
     static let v2UpThreads = 320
     static let tgMemoryBytes = 32768

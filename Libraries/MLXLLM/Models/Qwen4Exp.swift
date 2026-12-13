@@ -12,6 +12,25 @@ import MLX
 import MLXLMCommon
 import MLXNN
 
+/// Opt-in graph dispatch counts, scoped to the profiled task. Counts are not
+/// GPU completions or speculative rounds. Child tasks may share the collector.
+public final class Qwen4PathTrace: @unchecked Sendable {
+    @TaskLocal public static var current: Qwen4PathTrace?
+    public enum Path: Hashable, Sendable { case hcWrite, hcTail, gemv, fusedAttention }
+    private let lock = NSLock()
+    private var counts: [Path: Int] = [:]
+
+    public init() {}
+
+    fileprivate func record(_ path: Path, count: Int = 1) {
+        lock.withLock { counts[path, default: 0] += count }
+    }
+
+    public subscript(_ path: Path) -> Int {
+        lock.withLock { counts[path] ?? 0 }
+    }
+}
+
 // MARK: - Configuration
 
 public struct Qwen4ExpTextConfiguration: Codable, Sendable {
@@ -1180,6 +1199,13 @@ final class Qwen4ExpAttention: Module {
         let B = x.dim(0)
         let L = x.dim(1)
         let qsaCache = cache as? QSAKVCache
+        // Try before indexer(): it appends to the cache even on a dense row.
+        if Qwen4AttnFused.available,
+            let result = fusedCall(x, mask: mask, cache: cache, positionIds: positionIds)
+        {
+            Qwen4PathTrace.current?.record(.fusedAttention)
+            return result
+        }
         let selection = indexer(x, cache: qsaCache, positionIds: positionIds)
         var attnMask = mask
         if let qsa = selection.mask {
@@ -1329,12 +1355,24 @@ final class Qwen4ExpAttention: Module {
     /// The four projections of a row group in one launch (oMLX runs
     /// `row_exact_qmv.quantized_linears_tiled` over the stacked q/k/v/index
     /// bank). Nil when they do not share a transcribed layout.
-    private func projectedTogether(_ x: MLXArray, rows: Int) -> [MLXArray]? {
-        let linears = [qProj, kProj, vProj, indexer.indexQkProj].compactMap { $0 as? QuantizedLinear }
-        guard linears.count == 4 else {
-            Self.lastDecline = "notQuantized(\(linears.count)/4)"
-            return nil
+    func projectedTogether(_ x: MLXArray, rows: Int) -> [MLXArray]? {
+        let banks = [qProj, kProj, vProj, indexer.indexQkProj]
+        let linears = banks.compactMap { $0 as? QuantizedLinear }
+        if linears.isEmpty {
+            // QuantizedLinear subclasses Linear. Only exact, bias-free Linear
+            // instances have the raw weight semantics of the GEMV kernel.
+            guard banks.allSatisfy({ type(of: $0) == Linear.self && $0.bias == nil }) else {
+                return nil
+            }
+            var outputs = [MLXArray]()
+            for bank in banks {
+                guard let out = RowExactGemv.linear(weight: bank.weight, x: x) else { return nil }
+                outputs.append(out)
+            }
+            Qwen4PathTrace.current?.record(.gemv, count: outputs.count)
+            return outputs
         }
+        guard linears.count == banks.count else { return nil }
         // oMLX arms `vk_group_sg8` for 4..8 rows before the row-exact tile group:
         // one pass over all four weight banks, and it also folds the gate/up-style
         // second matrix. Falls through to `RowExactQMV` when the tuple is not one
@@ -1344,24 +1382,6 @@ final class Qwen4ExpAttention: Module {
             grouped.count == linears.count
         {
             return grouped
-        }
-        // Unquantized banks (the bf16 / FP8 packs) are the plain-`Linear` case,
-        // which `row_exact_qmv` cannot touch: oMLX answers it with
-        // `row_exact_gemv.unrolled_row_exact_gemv` - one row-major tile per
-        // projection, each row bit-equal to its own one-row product. The kernel
-        // needs a fixed N and inner extent, so the weights are not stacked here;
-        // it returns nil for a single row, which leaves one-row decode on the
-        // ordinary path.
-        let plain = [qProj, kProj, vProj, indexer.indexQkProj].compactMap { $0 as? Linear }
-        if plain.count == 4 {
-            let flat = x.reshaped([rows, x.dim(-1)])
-            let outs = plain.map { RowExactGemv.linear(weight: $0.weight, x: flat) }
-            if let outs = outs as? [MLXArray] {
-                RowExactGemv.traceCount += 1
-                return outs.map { $0.reshaped([1, rows, $0.dim(-1)]) }
-            }
-            Self.lastDecline = "plainLinear(rows=\(rows))"
-            return nil
         }
         let (rowsPerGroup, rps) = Self.fusedTile(rows: rows)
         let unrolled = rows > 1
@@ -1389,10 +1409,15 @@ final class Qwen4ExpAttention: Module {
     nonisolated(unsafe) public static var lastDecline = "n/a"
 
     func fusedCall(
-        _ x: MLXArray, selection: Qwen4ExpQSAIndexer.QSASelection,
+        _ x: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?, positionIds: MLXArray?
     ) -> MLXArray? {
         let rows = x.dim(1)
+        switch mask {
+        case .causal: break
+        case .none where rows == 1: break
+        default: return nil
+        }
         guard Qwen4AttnFused.available, x.dim(0) == 1, rows >= 1,
             rows <= Qwen4AttnFused.maxRows,
             qNorm.groupSize == nil, kNorm.groupSize == nil, qNorm.eps == kNorm.eps,
@@ -1400,8 +1425,11 @@ final class Qwen4ExpAttention: Module {
             x.dtype == .bfloat16 || x.dtype == .float16,
             let qsa = cache as? QSAKVCache, type(of: qsa) == QSAKVCache.self,
             qsa.positionDelta == 0,
-            // The dense arm only: the indexer selects every block.
-            selection.mask == nil, selection.gatheredTokens == nil
+            headDim == 256, rotaryDims == 64, kvHeads > 0, attentionHeads % (2 * kvHeads) == 0,
+            (qsa.indexKeys?.dim(1) ?? 0) == qsa.offset,
+            (qsa.indexPositionIds?.dim(-1) ?? 0) == qsa.offset,
+            // Mirror fromProjected's dense decision before mutating either cache.
+            (qsa.offset + rows) / indexer.compressRatio <= indexer.blockTopk
         else {
             Self.lastDecline = "gate"
             return nil
@@ -1422,15 +1450,9 @@ final class Qwen4ExpAttention: Module {
         let kOut = projected[1]
         let vOut = projected[2]
         let indexOut = projected[3]
-        // oMLX `indexer.from_projected` on the fused index projection: the append
-        // of the index keys, whose selection must still be "everything".
-        if indexer.fromProjected(
-            indexOut.reshaped([1, rows, indexer.nHeads + indexer.kvHeads, indexer.headDim]),
-            cache: qsa, positionIds: nil).mask != nil
-        {
-            Self.lastDecline = "sparseAfterFusedIndex"
-            return nil
-        }
+        // Commit point: no fallback after appending the projected index keys.
+        _ = indexer.fromProjected(
+            indexOut.reshaped([1, rows, -1]), cache: qsa, positionIds: positionIds)
         let (invFreq, selector) = frequencyTables()
         let positions = broadcast(
             MLXArray(Array((past ..< (past + rows)).map(Int32.init))).reshaped([1, rows]),
@@ -1699,7 +1721,7 @@ final class Qwen4ExpGatedResidual: Module {
     /// *written* stream is the passthrough. Falls back to the eager write plus the
     /// ordinary path when the kernels decline.
     func callAsFunction(
-        _ hyperInput: MLXArray, write pending: Qwen4PendingWrite?
+        _ hyperInput: MLXArray, write pending: Qwen4PendingWrite?, isLayerTail: Bool = false
     ) -> (MLXArray, MLXArray, MLXArray) {
         guard let pending else { return callAsFunction(hyperInput) }
         if HyperConnectionFused.isEnabled, hyperInput.ndim == 3,
@@ -1707,7 +1729,10 @@ final class Qwen4ExpGatedResidual: Module {
             let w = hcKernelWeights(hyperInput.dtype),
             let r = HyperConnectionFused.forward(w, hyperInput, write: (pending.branch, pending.gate))
         {
-            HyperConnectionFused.writeRounds += 1
+            if let trace = Qwen4PathTrace.current {
+                trace.record(.hcWrite)
+                if isLayerTail { trace.record(.hcTail) }
+            }
             return (r.0, r.1, r.2 ?? hyperInput[0..., 0..., 0 ..< 1] * 0)
         }
         let written = Qwen4ExpDecoderLayer.write(hyperInput, pending.branch, pending.gate)
@@ -2195,7 +2220,7 @@ public final class Qwen4ExpDecoderLayer: Module {
             }
             h = h + ple(h, inputIds: inputIds, cache: cache as? ArraysCache, mask: ssmMask)
         }
-        let (mixedAttn, hyperAttn, injectAttn) = attnHyper(h, write: pending)
+        let (mixedAttn, hyperAttn, injectAttn) = attnHyper(h, write: pending, isLayerTail: true)
         attentionInputSink?(mixedAttn)
         let branchAttn: MLXArray
         if isLinear {
