@@ -2141,6 +2141,10 @@ final class Qwen4ExpPLELayer: Module {
 // MARK: - Decoder / Model
 
 public final class Qwen4ExpDecoderLayer: Module {
+    /// Synchronous diagnostic sink: residual streams after attention and after
+    /// the MoE. Scoped to a forward so no checkpoint retains diagnostic arrays.
+    @TaskLocal static var residualProbe: (@Sendable (MLXArray, MLXArray) -> Void)?
+
     public let isLinear: Bool
     public let hasPLE: Bool
 
@@ -2234,8 +2238,13 @@ public final class Qwen4ExpDecoderLayer: Module {
         let (mixedMlp, hyperMlp, injectMlp) = mlpHyper(
             hyperAttn, write: Qwen4PendingWrite(branch: branchAttn, gate: injectAttn))
         let branchMlp = mlp(mixedMlp)
-        if deferWrite { return (hyperMlp, Qwen4PendingWrite(branch: branchMlp, gate: injectMlp)) }
-        return (Self.write(hyperMlp, branchMlp, injectMlp), nil)
+        if deferWrite {
+            Self.residualProbe?(hyperMlp, Self.write(hyperMlp, branchMlp, injectMlp))
+            return (hyperMlp, Qwen4PendingWrite(branch: branchMlp, gate: injectMlp))
+        }
+        let output = Self.write(hyperMlp, branchMlp, injectMlp)
+        Self.residualProbe?(hyperMlp, output)
+        return (output, nil)
     }
 
     func forward(
